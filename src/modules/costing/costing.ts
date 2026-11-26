@@ -463,6 +463,7 @@ export async function completionOf(db: Db, lotId: string) {
       rework: number;
       stitch_rates: number;
       pack_rates: number;
+      cutting_rates: number;
       good: number;
       packed: number;
     }[]
@@ -476,6 +477,11 @@ export async function completionOf(db: Db, lotId: string) {
                 WHERE lot_id = l.id AND status NOT IN ('COMPLETED', 'FAILED', 'CANCELLED')), 0)::int AS rework,
       (SELECT count(*) FROM stitching_issues WHERE lot_id = l.id AND status = 'POSTED' AND rate IS NULL)::int AS stitch_rates,
       (SELECT count(*) FROM packing_entries WHERE lot_id = l.id AND status = 'POSTED' AND rate IS NULL)::int AS pack_rates,
+      (SELECT count(*) FROM cutting_batches b WHERE b.lot_id = l.id AND b.status = 'FINALIZED' AND b.season_pay AND b.total_accepted_pieces > 0
+         AND EXISTS (SELECT 1 FROM seasons s WHERE b.cutting_date BETWEEN s.start_date AND COALESCE(s.end_date, 'infinity'))
+         AND NOT EXISTS (SELECT 1 FROM lot_costs c WHERE c.batch_id = b.id AND c.kind = 'CUTTING_LABOUR'
+                         AND c.reversal_of IS NULL AND NOT EXISTS (SELECT 1 FROM lot_costs r WHERE r.reversal_of = c.id))
+      )::int AS cutting_rates,
       ((SELECT COALESCE(sum(good), 0) FROM stitching_receipts WHERE lot_id = l.id AND status = 'POSTED')
         + (SELECT COALESCE(sum(recovered), 0) FROM rework_items WHERE lot_id = l.id AND status <> 'CANCELLED'))::int AS good,
       COALESCE((SELECT sum(pieces) FROM packing_entries WHERE lot_id = l.id AND status = 'POSTED'), 0)::int AS packed
@@ -500,6 +506,10 @@ export async function completionOf(db: Db, lotId: string) {
     blockers.push(
       `${state.stitch_rates + state.pack_rates} ${state.stitch_rates + state.pack_rates === 1 ? "rate is" : "rates are"} still pending (stitching or packing): set them so the pay is in the cost.`,
     );
+  }
+
+  if (state.cutting_rates > 0) {
+    blockers.push("The cutting rate for this item is not set for its season yet: set it on the Cutting pay page.");
   }
 
   if (state.packed === 0) blockers.push("Nothing is packed yet, so there is no cost per piece.");

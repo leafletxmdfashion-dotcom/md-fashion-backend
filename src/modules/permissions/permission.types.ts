@@ -125,7 +125,13 @@ export const PERMISSION_GROUPS = [
       {
         key: "seasons.manage",
         label: "Start & end seasons",
-        description: "Start a season, change its name or planned end, and end it (its dates are then locked).",
+        description: "Start a season, rename it, set cutting rates, and end it (its dates are then locked).",
+      },
+      {
+        key: "seasons.reopen",
+        label: "Reopen a season",
+        description:
+          "Reopen the season that ended last, with a reason (its cutting pay is taken back until it ends again).",
       },
     ],
   },

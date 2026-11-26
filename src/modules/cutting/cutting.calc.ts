@@ -16,7 +16,7 @@ const KG = 1_000_000n;
 
 export type WeightSource = "MEASURED" | "CALCULATED";
 
-export type PayMode = "PER_PIECE" | "PER_PALA" | "PER_KG" | "FIXED_JOB" | "SALARY";
+export type PayMode = "PER_PIECE" | "PER_PALA" | "PER_KG" | "FIXED_JOB" | "SALARY" | "SEASONAL";
 
 export interface Issue {
   /** Dotted field path, e.g. "colours.0.rolls.1.returnedKg". */
@@ -498,6 +498,8 @@ export function cuttingEarning(mode: PayMode, rate: string, work: Totals): Earni
     PER_KG: work.consumedKg,
     FIXED_JOB: KG,
     SALARY: null,
+    // Paid by the season statement, not per cutting.
+    SEASONAL: null,
   }[mode];
 
   if (quantity === null) return null;

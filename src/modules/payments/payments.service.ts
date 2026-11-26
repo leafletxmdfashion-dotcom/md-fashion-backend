@@ -38,7 +38,7 @@ function audit(actor: AuthContext, meta: ClientMeta) {
 const money = (value: string | number | null | undefined) => Number(value ?? 0).toFixed(2);
 
 /** Ledger rows with the kind they count under (a reversal counts under what it reverses). */
-const ENTRIES = (karigarId?: string) => Prisma.sql`
+export const ENTRIES = (karigarId?: string) => Prisma.sql`
   SELECT l.id, l.seq, l.karigar_id, l.entry_date, l.type, l.amount, l.description, l.method, l.category, l.reference,
          l.source_type, l.source_id, l.created_by, l.created_at,
          CASE WHEN l.type IN ('EARNING', 'EARNING_REVERSAL') THEN 'EARNING'

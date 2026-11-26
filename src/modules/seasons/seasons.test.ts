@@ -11,10 +11,7 @@ const daysAgo = (n: number) => new Date(Date.parse(today) - n * 86_400_000).toIS
 const start = (client: TestClient, body: object) =>
   client.send("post", "/api/v1/seasons", {
     name: "Summer 2082",
-    kind: "SUMMER",
-    year: 2082,
     startDate: daysAgo(60),
-    plannedEnd: daysAgo(-30),
     notes: null,
     ...body,
   });
@@ -28,8 +25,8 @@ async function owner() {
 /** Opens a season (in SQL, to set up dates the API would rightly refuse around existing work). */
 const openSeason = (name: string, from: string) =>
   sql(
-    `INSERT INTO seasons (name, kind, year, start_date, planned_end, status, started_by)
-     SELECT $1, 'OTHER', 2082, $2::date, $2::date + 90, 'OPEN', id FROM users LIMIT 1`,
+    `INSERT INTO seasons (name, start_date, status, started_by)
+     SELECT $1, $2::date, 'OPEN', id FROM users LIMIT 1`,
     [name, from],
   );
 
@@ -56,24 +53,18 @@ describe("seasons", () => {
       startDate: daysAgo(60),
       endDate: null,
       days: 61,
-      plannedDays: 91,
-      overdueDays: 0,
       startedBy: "Olivia Owner",
     });
 
     const id = summer.body.data.season.id as string;
 
     // Only one open season, and the next is never started for you.
-    expect((await start(client, { name: "Winter 2082", kind: "WINTER" })).body.error.message).toMatch(
-      /Summer 2082 is still open/,
-    );
+    expect((await start(client, { name: "Winter 2082" })).body.error.message).toMatch(/Summer 2082 is still open/);
 
-    const renamed = await client.send("patch", `/api/v1/seasons/${id}`, { name: "Garmi 2082", plannedEnd: daysAgo(5) });
+    const renamed = await client.send("patch", `/api/v1/seasons/${id}`, { name: "Garmi 2082", notes: "Renamed" });
 
-    expect(renamed.body.data.season).toMatchObject({ name: "Garmi 2082", plannedDays: 56, overdueDays: 5 });
-    expect(
-      (await client.send("patch", `/api/v1/seasons/${id}`, { plannedEnd: daysAgo(90) })).body.error.details.plannedEnd,
-    ).toBeDefined();
+    expect(renamed.body.data.season).toMatchObject({ name: "Garmi 2082", notes: "Renamed" });
+    expect((await client.send("patch", `/api/v1/seasons/${id}`, { name: "" })).status).toBe(400);
     expect((await client.send("post", `/api/v1/seasons/${id}/end`, { endDate: daysAgo(61) })).status).toBe(400);
 
     const ended = await client.send("post", `/api/v1/seasons/${id}/end`, { endDate: daysAgo(10) });
@@ -98,11 +89,11 @@ describe("seasons", () => {
     // The next starts after the last one ended, under a name of its own.
     const list = (await client.get("/api/v1/seasons")).body.data;
 
-    expect(list.next).toMatchObject({ earliestStart: daysAgo(9), suggestedStart: daysAgo(9), suggestedKind: "WINTER" });
-    expect((await start(client, { name: "Winter 2082", kind: "WINTER", startDate: daysAgo(10) })).status).toBe(400);
-    expect((await start(client, { name: "garmi 2082", kind: "WINTER", startDate: daysAgo(9) })).status).toBe(400);
+    expect(list.next).toMatchObject({ earliestStart: daysAgo(9), suggestedStart: daysAgo(9), lastName: "Garmi 2082" });
+    expect((await start(client, { name: "Winter 2082", startDate: daysAgo(10) })).status).toBe(400);
+    expect((await start(client, { name: "garmi 2082", startDate: daysAgo(9) })).status).toBe(400);
 
-    const winter = await start(client, { name: "Winter 2082", kind: "WINTER", startDate: daysAgo(9) });
+    const winter = await start(client, { name: "Winter 2082", startDate: daysAgo(9) });
 
     expect(winter.status, JSON.stringify(winter.body)).toBe(201);
 
@@ -136,6 +127,16 @@ describe("seasons", () => {
     expect(early.body.error.details.endDate[0]).toBe(
       `Work is posted up to ${today}. End the season on or after that date.`,
     );
+
+    // The cutting master's season pay needs the item's rate before the season can end.
+    const noRate = await client.send("post", `/api/v1/seasons/${id}/end`, {});
+
+    expect(noRate.status).toBe(409);
+    expect(noRate.body.error.message).toBe("Set the cutting rate first for: Polo (Cutter).");
+
+    const articleId = (await sql("SELECT id FROM articles")).rows[0].id as string;
+
+    expect((await client.send("put", `/api/v1/seasons/${id}/rates`, { articleId, rate: 1 })).status).toBe(200);
     expect((await client.send("post", `/api/v1/seasons/${id}/end`, {})).status).toBe(200);
   });
 
@@ -315,7 +316,7 @@ describe("seasons", () => {
     expect((await client.send("patch", `/api/v1/seasons/${id}`, { status: "CLOSED" })).status).toBe(400);
     expect((await client.send("post", `/api/v1/seasons/${id}/end`, { endDate: "2999-01-01" })).status).toBe(400);
     expect((await client.send("post", `/api/v1/seasons/${id}/end`, { endDate: "31/12/2025" })).status).toBe(400);
-    expect((await start(client, { year: 1999 })).status).toBe(400);
+    expect((await start(client, { kind: "SUMMER" })).status).toBe(400);
 
     const sly = await client.send("patch", `/api/v1/seasons/${id}`, { name: "Robert'); DROP TABLE seasons;--" });
 
@@ -331,10 +332,7 @@ describe("seasons", () => {
 
   it("let only one of two simultaneous starts through", async () => {
     const client = await owner();
-    const results = await Promise.all([
-      start(client, { name: "Summer 2082" }),
-      start(client, { name: "Winter 2082", kind: "WINTER" }),
-    ]);
+    const results = await Promise.all([start(client, { name: "Summer 2082" }), start(client, { name: "Winter 2082" })]);
 
     expect(results.map((res) => res.status).sort()).toEqual([201, 409]);
     expect((await sql("SELECT count(*)::int AS n FROM seasons WHERE status = 'OPEN'")).rows[0].n).toBe(1);

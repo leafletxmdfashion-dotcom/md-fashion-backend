@@ -21,7 +21,7 @@ export const KARIGAR_CATEGORIES = [
   "OTHER",
 ] as const;
 
-export const PAY_MODES = ["PER_PIECE", "PER_PALA", "PER_KG", "FIXED_JOB", "SALARY"] as const;
+export const PAY_MODES = ["PER_PIECE", "PER_PALA", "PER_KG", "FIXED_JOB", "SALARY", "SEASONAL"] as const;
 
 export const KARIGAR_COLUMNS: ColumnSpecs = {
   name: { type: "text", sql: "k.search_text", sortSql: "k.name" },
@@ -44,27 +44,36 @@ const optionalText = (max: number) =>
     .nullish()
     .transform((value) => value || null);
 
-export const karigarSchema = z.strictObject({
-  name: z.string().trim().min(1, "Name is required.").max(100, "Keep the name under 100 characters."),
-  phone: optionalText(20).refine((value) => value === null || /^\+?[\d\s()-]{7,}$/.test(value), {
-    message: "Enter a phone number, digits only.",
-  }),
-  category: z.enum(KARIGAR_CATEGORIES, { error: "Choose a category." }),
-  payMode: z.enum(PAY_MODES, { error: "Choose how they are paid." }),
-  payRate: z
-    .number({ error: "Enter the rate." })
-    .min(0, "Rate cannot be negative.")
-    .max(9_999_999, "Rate is too large.")
-    .multipleOf(0.01, "Use at most 2 decimals.")
-    // Left out (or ignored, without See prices & costs) keeps the current rate; a new person gets 0.
-    .optional(),
-  active: z.boolean().default(true),
-  /** The login this person uses to see their own ledger; left out keeps the current one. */
-  userId: z.uuid("Choose a login.").nullish(),
-  /** A new login for this person, created with the record (needs users.manage). */
-  login: personLoginSchema.optional(),
-  notes: optionalText(500),
-});
+export const karigarSchema = z
+  .strictObject({
+    name: z.string().trim().min(1, "Name is required.").max(100, "Keep the name under 100 characters."),
+    phone: optionalText(20).refine((value) => value === null || /^\+?[\d\s()-]{7,}$/.test(value), {
+      message: "Enter a phone number, digits only.",
+    }),
+    category: z.enum(KARIGAR_CATEGORIES, { error: "Choose a category." }),
+    payMode: z.enum(PAY_MODES, { error: "Choose how they are paid." }),
+    payRate: z
+      .number({ error: "Enter the rate." })
+      .min(0, "Rate cannot be negative.")
+      .max(9_999_999, "Rate is too large.")
+      .multipleOf(0.01, "Use at most 2 decimals.")
+      // Left out (or ignored, without See prices & costs) keeps the current rate; a new person gets 0.
+      .optional(),
+    active: z.boolean().default(true),
+    /** The login this person uses to see their own ledger; left out keeps the current one. */
+    userId: z.uuid("Choose a login.").nullish(),
+    /** A new login for this person, created with the record (needs users.manage). */
+    login: personLoginSchema.optional(),
+    notes: optionalText(500),
+  })
+  // Cutting masters are always paid by the season (rates per item, set on the season), and only they are.
+  .transform((input) =>
+    input.category === "CUTTING_MASTER" ? { ...input, payMode: "SEASONAL" as const, payRate: 0 } : input,
+  )
+  .refine((input) => input.payMode !== "SEASONAL" || input.category === "CUTTING_MASTER", {
+    message: "Season pay is only for cutting masters.",
+    path: ["payMode"],
+  });
 
 export const karigarListQuerySchema = z.object({
   search: z.string().trim().max(100).optional(),

@@ -9,6 +9,7 @@ import { recordAudit } from "../audit/audit.service";
 import { requireAuth } from "../auth/auth.middleware";
 import { requirePermission } from "../permissions/permission.middleware";
 import type { AuthContext, ClientMeta } from "../sessions/session.types";
+import { payCheck, settleSeason, unsettleSeason } from "./season-pay";
 
 // Seasons: date ranges the admin starts and ends by hand (ending one never starts the next). Once
 // any season exists, the database refuses anything dated outside the open season (migration
@@ -16,8 +17,6 @@ import type { AuthContext, ClientMeta } from "../sessions/session.types";
 // seasons: stock, unfinished work and balances continue on their own.
 
 type Tx = Prisma.TransactionClient;
-
-const KINDS = ["SUMMER", "WINTER", "OTHER"] as const;
 
 function fieldError(path: string, message: string): AppError {
   return new AppError(400, ErrorCode.VALIDATION_ERROR, message, { [path]: [message] });
@@ -36,12 +35,6 @@ const daysBetween = (a: string, b: string) => Math.round((Date.parse(b) - Date.p
 
 const name = z.string().trim().min(1, "Enter the season's name.").max(60, "Keep the name under 60 characters.");
 
-const year = z
-  .number({ error: "Enter the year, e.g. 2082." })
-  .int("Enter the year, e.g. 2082.")
-  .min(2000, "Enter the year in BS, e.g. 2082.")
-  .max(2200, "Enter the year in BS, e.g. 2082.");
-
 const notes = z
   .string()
   .trim()
@@ -49,26 +42,20 @@ const notes = z
   .nullish()
   .transform((value) => value || null);
 
-const isoDate = z.iso.date("Enter a valid date.");
+export const startSchema = z.strictObject({ name, startDate: businessDate, notes });
 
-const kind = z.enum(KINDS, { error: "Choose Summer, Winter or Other." });
+export const updateSchema = z.strictObject({ name: name.optional(), notes: notes.optional() });
 
-export const startSchema = z
-  .strictObject({ name, kind, year, startDate: businessDate, plannedEnd: isoDate, notes })
-  .refine((input) => input.plannedEnd >= input.startDate, {
-    path: ["plannedEnd"],
-    message: "The planned end must be on or after the start.",
-  });
-
-export const updateSchema = z.strictObject({
-  name: name.optional(),
-  kind: kind.optional(),
-  year: year.optional(),
-  plannedEnd: isoDate.optional(),
-  notes: notes.optional(),
+export const endSchema = z.strictObject({
+  /** Usually left out: the season ends today. */
+  endDate: businessDate.optional(),
+  /** Pay cutting masters for pieces not yet stitched at the cut count. */
+  payAtCut: z.boolean().optional(),
 });
 
-export const endSchema = z.strictObject({ endDate: businessDate.optional() });
+const reopenSchema = z.strictObject({
+  reason: z.string().trim().min(3, "Give a reason (at least 3 characters).").max(500),
+});
 
 const idSchema = z.object({ id: z.uuid() });
 
@@ -78,10 +65,7 @@ interface SeasonRow {
   id: string;
   number: number;
   name: string;
-  kind: string;
-  year: number;
   start_date: Date;
-  planned_end: Date;
   end_date: Date | null;
   status: string;
   notes: string | null;
@@ -92,7 +76,7 @@ interface SeasonRow {
 }
 
 const SEASON_SELECT = Prisma.sql`
-  SELECT s.id, s.number, s.name, s.kind, s.year, s.start_date, s.planned_end, s.end_date, s.status, s.notes,
+  SELECT s.id, s.number, s.name, s.start_date, s.end_date, s.status, s.notes,
          su.name AS started_by, s.started_at, cu.name AS closed_by, s.closed_at
   FROM seasons s
   JOIN users su ON su.id = s.started_by
@@ -101,26 +85,17 @@ const SEASON_SELECT = Prisma.sql`
 function dto(row: SeasonRow) {
   const today = factoryToday();
   const start = day(row.start_date)!;
-  const plannedEnd = day(row.planned_end)!;
   const end = day(row.end_date);
-  const open = row.status === "OPEN";
 
   return {
     id: row.id,
     number: row.number,
     name: row.name,
-    kind: row.kind as (typeof KINDS)[number],
-    year: row.year,
     status: row.status as "OPEN" | "CLOSED",
     startDate: start,
-    plannedEnd,
     endDate: end,
     /** Days the season ran (to today while open), counting both ends. */
     days: daysBetween(start, end ?? today) + 1,
-    /** Days it was planned to run. */
-    plannedDays: daysBetween(start, plannedEnd) + 1,
-    /** Open season only: days past the planned end (0 until then). */
-    overdueDays: open ? Math.max(0, daysBetween(plannedEnd, today)) : 0,
     notes: row.notes,
     startedBy: row.started_by,
     startedAt: row.started_at,
@@ -159,9 +134,8 @@ async function list() {
       suggestedStart: suggested < today ? suggested : today,
       /** The first date anything was posted on: the first season should start on or before it. */
       firstPosting: posted.first,
-      /** Summer after Winter and the other way round. */
-      suggestedKind: !last ? null : last.kind === "SUMMER" ? ("WINTER" as const) : ("SUMMER" as const),
-      lastYear: last?.year ?? null,
+      /** The last season's name, to suggest the next one from. */
+      lastName: last?.name ?? null,
     },
   };
 }
@@ -210,10 +184,7 @@ async function start(actor: AuthContext, input: z.infer<typeof startSchema>, met
     const created = await tx.season.create({
       data: {
         name: input.name,
-        kind: input.kind,
-        year: input.year,
         startDate: new Date(input.startDate),
-        plannedEnd: new Date(input.plannedEnd),
         notes: input.notes,
         startedById: actor.user.id,
       },
@@ -223,7 +194,7 @@ async function start(actor: AuthContext, input: z.infer<typeof startSchema>, met
     await recordAudit(tx, {
       type: "SEASON_STARTED",
       ...audit(actor, meta),
-      metadata: { seasonId: created.id, name: input.name, startDate: input.startDate, plannedEnd: input.plannedEnd },
+      metadata: { seasonId: created.id, name: input.name, startDate: input.startDate },
     });
 
     return created.id;
@@ -232,7 +203,7 @@ async function start(actor: AuthContext, input: z.infer<typeof startSchema>, met
   return get(id);
 }
 
-/** Renames the open season or moves its planned end; when it started is fixed. */
+/** Renames the open season or changes its notes; when it started is fixed. */
 async function update(actor: AuthContext, id: string, input: z.infer<typeof updateSchema>, meta: ClientMeta) {
   await transaction(async (tx) => {
     await lockSeasons(tx);
@@ -245,17 +216,10 @@ async function update(actor: AuthContext, id: string, input: z.infer<typeof upda
 
     if (input.name !== undefined) await assertNameFree(tx, input.name, id);
 
-    if (input.plannedEnd !== undefined && input.plannedEnd < day(season.startDate)!) {
-      throw fieldError("plannedEnd", "The planned end must be on or after the start.");
-    }
-
     await tx.season.update({
       where: { id },
       data: {
         ...(input.name !== undefined ? { name: input.name } : {}),
-        ...(input.kind !== undefined ? { kind: input.kind } : {}),
-        ...(input.year !== undefined ? { year: input.year } : {}),
-        ...(input.plannedEnd !== undefined ? { plannedEnd: new Date(input.plannedEnd) } : {}),
         ...(input.notes !== undefined ? { notes: input.notes } : {}),
       },
     });
@@ -294,9 +258,22 @@ async function end(actor: AuthContext, id: string, input: z.infer<typeof endSche
       throw fieldError("endDate", `Work is posted up to ${last}. End the season on or after that date.`);
     }
 
+    const blockers = await closeBlockers(tx, startDate, endDate);
+
+    if (blockers.length > 0) throw errors.conflict(blockers.join(" "));
+
+    // Cutting masters' season pay, settled into their ledgers on the last day.
+    await settleSeason(tx, actor, id, endDate, input.payAtCut ?? false);
+
     await tx.season.update({
       where: { id },
-      data: { status: "CLOSED", endDate: new Date(endDate), closedById: actor.user.id, closedAt: new Date() },
+      data: {
+        status: "CLOSED",
+        endDate: new Date(endDate),
+        closedById: actor.user.id,
+        closedAt: new Date(),
+        closing: await figures(tx, startDate, endDate),
+      },
     });
     await recordAudit(tx, {
       type: "SEASON_ENDED",
@@ -318,7 +295,126 @@ export async function postableDate(tx: Tx, date: Date): Promise<Date> {
   return row?.message ? new Date(factoryToday()) : date;
 }
 
-export const seasonService = { list, get, start, update, end };
+/** Work still open that would leave the season's books wrong if it ended now. */
+async function closeBlockers(db: Tx | typeof prisma, from: string, to: string): Promise<string[]> {
+  const [row] = await db.$queryRaw<{ drafts: number; rates: number }[]>`
+    SELECT
+      (SELECT count(*) FROM cutting_batches WHERE status = 'ISSUED')::int AS drafts,
+      ((SELECT count(*) FROM stitching_issues WHERE status = 'POSTED' AND rate IS NULL
+          AND issue_date BETWEEN ${from}::date AND ${to}::date)
+       + (SELECT count(*) FROM packing_entries WHERE status = 'POSTED' AND rate IS NULL
+          AND pack_date BETWEEN ${from}::date AND ${to}::date))::int AS rates`;
+  const blockers: string[] = [];
+
+  if (row!.drafts > 0) {
+    blockers.push(
+      `${row!.drafts} ${row!.drafts === 1 ? "cutting has" : "cuttings have"} fabric issued but not finalized: finalize or reverse ${row!.drafts === 1 ? "it" : "them"}.`,
+    );
+  }
+
+  if (row!.rates > 0) {
+    blockers.push(
+      `${row!.rates} stitching or packing ${row!.rates === 1 ? "rate is" : "rates are"} still pending: set them so the season's pay is complete.`,
+    );
+  }
+
+  return blockers;
+}
+
+/**
+ * What a season did and what it hands on: work done in it, and stock, work in hand and balances as
+ * they stood on its last day. Saved when it ends; worked out live for the open season.
+ */
+async function figures(db: Tx | typeof prisma, from: string, to: string) {
+  const [row] = await db.$queryRaw<Record<string, string>[]>`
+    SELECT
+      (SELECT COALESCE(sum(qty_in) FILTER (WHERE type = 'PURCHASE_IN'), 0)
+              - COALESCE(sum(qty_out) FILTER (WHERE type = 'PURCHASE_REVERSAL'), 0)
+         FROM fabric_movements WHERE movement_date BETWEEN ${from}::date AND ${to}::date)::text AS fabric_bought,
+      (SELECT COALESCE(sum(total_consumed_kg + total_wastage_kg), 0) FROM cutting_batches
+         WHERE status = 'FINALIZED' AND cutting_date BETWEEN ${from}::date AND ${to}::date)::text AS fabric_used,
+      (SELECT COALESCE(sum(qty_in - qty_out), 0) FROM fabric_movements WHERE movement_date <= ${to}::date)::text AS fabric_left,
+      (SELECT COALESCE(sum(total_accepted_pieces), 0) FROM cutting_batches
+         WHERE status = 'FINALIZED' AND cutting_date BETWEEN ${from}::date AND ${to}::date)::text AS cut,
+      (SELECT COALESCE(sum(good), 0) FROM stitching_receipts
+         WHERE status = 'POSTED' AND receipt_date BETWEEN ${from}::date AND ${to}::date)::text AS stitched,
+      (SELECT COALESCE(sum(pieces), 0) FROM packing_entries
+         WHERE status = 'POSTED' AND pack_date BETWEEN ${from}::date AND ${to}::date)::text AS packed,
+      (SELECT COALESCE(sum(qty_out) FILTER (WHERE type = 'DISPATCH'), 0)
+              - COALESCE(sum(qty_in) FILTER (WHERE type = 'DISPATCH_REVERSAL'), 0)
+         FROM godown_movements WHERE movement_date BETWEEN ${from}::date AND ${to}::date)::text AS dispatched,
+      (SELECT COALESCE(sum(qty_in - qty_out), 0) FROM godown_movements WHERE movement_date <= ${to}::date)::text AS godown_left,
+      (SELECT count(*) FROM production_lots WHERE status = 'ACTIVE' AND production_date <= ${to}::date)::text AS open_lots,
+      (SELECT COALESCE(sum(amount), 0) FROM lot_costs WHERE entry_date BETWEEN ${from}::date AND ${to}::date)::text AS cost,
+      (SELECT COALESCE(sum(amount), 0) FROM karigar_ledger WHERE source_type = 'SEASON'
+         AND entry_date BETWEEN ${from}::date AND ${to}::date)::text AS cutting_pay,
+      (SELECT COALESCE(sum(b) FILTER (WHERE b > 0), 0) FROM (SELECT sum(amount) AS b FROM karigar_ledger
+         WHERE entry_date <= ${to}::date GROUP BY karigar_id) x)::text AS payable`;
+  const value = (key: string) => Number(row![key] ?? 0);
+
+  return {
+    fabricBought: value("fabric_bought"),
+    fabricUsed: value("fabric_used"),
+    fabricLeft: value("fabric_left"),
+    cut: value("cut"),
+    stitched: value("stitched"),
+    packed: value("packed"),
+    dispatched: value("dispatched"),
+    godownLeft: value("godown_left"),
+    openLots: value("open_lots"),
+    cost: value("cost"),
+    cuttingPay: value("cutting_pay"),
+    payable: value("payable"),
+  };
+}
+
+/** What ending the season today would meet, its cutting pay, and its figures (saved ones once ended). */
+async function closeCheck(id: string) {
+  const season = await get(id);
+  const [saved] = await prisma.$queryRaw<{ closing: unknown }[]>`SELECT closing FROM seasons WHERE id = ${id}::uuid`;
+  const to = season.endDate ?? factoryToday();
+
+  return {
+    blockers: season.status === "OPEN" ? await closeBlockers(prisma, season.startDate, to) : [],
+    cuttingPay: await payCheck(prisma, id),
+    figures:
+      (saved?.closing as Awaited<ReturnType<typeof figures>> | null) ?? (await figures(prisma, season.startDate, to)),
+  };
+}
+
+/** Reopens the season that ended last, before another starts: its cutting pay is taken back. */
+async function reopen(actor: AuthContext, id: string, reason: string, meta: ClientMeta) {
+  await transaction(async (tx) => {
+    await lockSeasons(tx);
+
+    const season = await tx.season.findUnique({ where: { id } });
+
+    if (!season) throw errors.notFound("Season");
+
+    if (season.status !== "CLOSED") throw errors.conflict(`${season.name} has not ended.`);
+
+    if (await tx.season.findFirst({ where: { status: "OPEN" }, select: { id: true } })) {
+      throw errors.conflict(
+        "Another season is open. Only the last season can be reopened, before the next one starts.",
+      );
+    }
+
+    const later = await tx.season.findFirst({ where: { startDate: { gt: season.startDate } }, select: { name: true } });
+
+    if (later) throw errors.conflict(`${later.name} came after it. Only the last season can be reopened.`);
+
+    await tx.season.update({
+      where: { id },
+      data: { status: "OPEN", endDate: null, closedById: null, closedAt: null, closing: Prisma.DbNull },
+    });
+    await unsettleSeason(tx, actor, id, reason);
+    await recordAudit(tx, { type: "SEASON_REOPENED", ...audit(actor, meta), metadata: { seasonId: id, reason } });
+  });
+
+  return get(id);
+}
+
+export const seasonService = { list, get, start, update, end, closeCheck, reopen };
 
 // ── Routes ─────────────────────────────────────────────────────────────────
 
@@ -350,6 +446,16 @@ export function seasonRoutes(): Router {
     const season = await update(actorOf(req), idOf(req), updateSchema.parse(req.body), clientMeta(req));
 
     res.json({ success: true, data: { season } });
+  }) satisfies RequestHandler);
+
+  router.get("/:id/close-check", view, (async (req, res) => {
+    res.json({ success: true, data: await closeCheck(idOf(req)) });
+  }) satisfies RequestHandler);
+
+  router.post("/:id/reopen", requirePermission("seasons.reopen"), (async (req, res) => {
+    const { reason } = reopenSchema.parse(req.body);
+
+    res.json({ success: true, data: { season: await reopen(actorOf(req), idOf(req), reason, clientMeta(req)) } });
   }) satisfies RequestHandler);
 
   router.post("/:id/end", manage, (async (req, res) => {

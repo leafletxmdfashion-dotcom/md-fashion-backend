@@ -111,6 +111,8 @@ export const AUDIT_EVENTS = {
   SEASON_STARTED: e("Season started", "Seasons", "notice"),
   SEASON_UPDATED: e("Season edited", "Seasons"),
   SEASON_ENDED: e("Season ended: its dates are locked", "Seasons", "warning"),
+  SEASON_REOPENED: e("Season reopened", "Seasons", "warning"),
+  SEASON_RATE_SET: e("Season cutting rate set", "Seasons", "notice"),
   LOT_COST_REMOVED: e("Cost removed from a lot", "Costing", "warning"),
   APPROVAL_REQUESTED: e("Correction sent for approval", "Approvals & settings", "notice"),
   APPROVAL_APPROVED: e("Correction approved", "Approvals & settings", "warning"),

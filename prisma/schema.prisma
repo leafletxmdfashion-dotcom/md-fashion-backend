@@ -482,6 +482,8 @@ model CuttingBatch {
   /// DRAFT | ISSUED | FINALIZED | REVERSED (CHECK constraint)
   status              String            @default("DRAFT")
   /// Fabric cost posted at a provisional rate (a bill was pending); re-costed when the bill is added.
+  /// Finalized by a season-paid cutting master: paid through the season statement.
+  seasonPay           Boolean           @default(false) @map("season_pay")
   costProvisional     Boolean           @default(false) @map("cost_provisional")
   notes               String?
   widthM              Decimal?          @map("width_m") @db.Decimal(12, 6)
@@ -1148,12 +1150,7 @@ model Season {
   id          String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
   number      Int       @unique @default(autoincrement())
   name        String
-  /// SUMMER | WINTER | OTHER (CHECK constraint)
-  kind        String
-  /// Nepali (BS) year, e.g. 2082.
-  year        Int
   startDate   DateTime  @map("start_date") @db.Date
-  plannedEnd  DateTime  @map("planned_end") @db.Date
   endDate     DateTime? @map("end_date") @db.Date
   status      String    @default("OPEN")
   notes       String?
@@ -1161,6 +1158,8 @@ model Season {
   startedAt   DateTime  @default(now()) @map("started_at") @db.Timestamptz(6)
   closedById  String?   @map("closed_by") @db.Uuid
   closedAt    DateTime? @map("closed_at") @db.Timestamptz(6)
+  /// What the season closed with, saved when it ended (see seasons.ts closingFigures).
+  closing     Json?
   startedBy   User      @relation("SeasonStartedBy", fields: [startedById], references: [id], onDelete: NoAction, onUpdate: NoAction)
   closedBy    User?     @relation("SeasonClosedBy", fields: [closedById], references: [id], onDelete: NoAction, onUpdate: NoAction)
 

@@ -6,6 +6,7 @@ import { AppError, ErrorCode, errors } from "../../lib/errors";
 import { articleService } from "../articles/article.service";
 import { recordAudit } from "../audit/audit.service";
 import { completionOf } from "../costing/costing";
+import { postSeasonLabour } from "../seasons/season-pay";
 import type { AuthContext, ClientMeta } from "../sessions/session.types";
 import {
   CALCULATION_VERSION,
@@ -1019,12 +1020,16 @@ async function finalizeLocked(
       totalAcceptedPieces: result.totals.acceptedPieces,
       fabricCost: toDecimal(consumedCost + wastageCost, 2),
       earningAmount: earning ? toDecimal(earning.amount, 2) : null,
+      seasonPay: payMode === "SEASONAL",
       finalizedById: actor.user.id,
       finalizedAt: new Date(),
     },
   });
 
   if (lot.status === "DRAFT") await tx.productionLot.update({ where: { id: lot.id }, data: { status: "ACTIVE" } });
+
+  // Season pay: the lot's cutting labour is the season rate × pieces cut, once a rate is set.
+  if (payMode === "SEASONAL") await postSeasonLabour(tx, actor, [id]);
 
   await recordAudit(tx, {
     type: "CUTTING_FINALIZED",

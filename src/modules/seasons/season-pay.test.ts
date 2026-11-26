@@ -1,0 +1,167 @@
+import { beforeEach, describe, expect, it } from "vitest";
+
+import { cutLot, post, stitchedLot, today } from "../../test/fixtures";
+import { createUser, loggedInClient, resetDatabase, sql } from "../../test/helpers";
+
+beforeEach(resetDatabase);
+
+const daysAgo = (n: number) => new Date(Date.parse(today) - n * 86_400_000).toISOString().slice(0, 10);
+
+/**
+ * Cutter cuts Polo (LOT-1, 84 pieces, all stitched) and Tee (LOT-2, 84 pieces, none stitched yet).
+ * Rs 500 advance before the season; in it, Rs 300 advance and Rs 50 expense (kharcha 350).
+ */
+async function season() {
+  const lot = await stitchedLot();
+  const { owner, fabricId, masterId } = lot;
+  const tee = await cutLot(owner, fabricId, masterId, "Tee", "LOT-2");
+  const money = (type: string, amount: number, entryDate: string) =>
+    post(owner, "/api/v1/payments/entries", { karigarId: masterId, type, amount, entryDate });
+
+  await money("ADVANCE", 500, daysAgo(40));
+
+  const { id } = (await post(owner, "/api/v1/seasons", { name: "Garmi 2082", startDate: daysAgo(30) })).season as {
+    id: string;
+  };
+
+  await money("ADVANCE", 300, today);
+  await money("EXPENSE", 50, today);
+
+  const rate = (articleId: string, value: number) =>
+    owner.send("put", `/api/v1/seasons/${id}/rates`, { articleId, rate: value });
+
+  return { ...lot, id, teeArticleId: tee.articleId, teeLotId: tee.lotId, rate };
+}
+
+const labour = async (lotId: string) =>
+  (
+    await sql(
+      "SELECT COALESCE(sum(amount), 0)::text AS amount FROM lot_costs WHERE lot_id = $1 AND kind = 'CUTTING_LABOUR'",
+      [lotId],
+    )
+  ).rows[0].amount as string;
+
+describe("cutting master season pay", () => {
+  it("shows the sheet: per item C and S pieces, rate, amount, kharcha, opening and what remains", async () => {
+    const { owner, id, masterId, articleId, teeArticleId, lotId, teeLotId, rate } = await season();
+    const url = `/api/v1/seasons/${id}/cutting-pay/${masterId}`;
+    const before = (await owner.get(url)).body.data;
+
+    expect(
+      before.lines.map((line: { item: string; cut: number; stitched: number; rate: null }) => [
+        line.item,
+        line.cut,
+        line.stitched,
+        line.rate,
+      ]),
+    ).toEqual([
+      ["Polo", 84, 84, null],
+      ["Tee", 84, 0, null],
+    ]);
+    expect(before.missingRates).toEqual(["Polo", "Tee"]);
+    // No rate yet: the lot's cutting labour waits.
+    expect(await labour(lotId)).toBe("0");
+
+    expect((await rate(articleId, 2)).status).toBe(200);
+    expect((await rate(teeArticleId, 3)).status).toBe(200);
+
+    const sheet = (await owner.get(url)).body.data;
+
+    expect(sheet.lines.map((line: { amount: string; pending: number }) => [line.amount, line.pending])).toEqual([
+      ["168.00", 0],
+      ["0.00", 84],
+    ]);
+    // Opening −500 (advance before the season) + earned 168 − kharcha 350 = −682.
+    expect(sheet.totals).toMatchObject({
+      cut: 168,
+      stitched: 84,
+      pending: 84,
+      earned: "168.00",
+      opening: "-500.00",
+      kharcha: "350.00",
+      other: "0.00",
+      net: "-682.00",
+    });
+    expect(sheet.entries).toHaveLength(2);
+    // The lot cost is the season rate × pieces cut.
+    expect([await labour(lotId), await labour(teeLotId)]).toEqual(["168.00", "252.00"]);
+
+    // A new rate re-prices the item's cuttings in the season.
+    expect((await rate(articleId, 2.5)).status).toBe(200);
+    expect(await labour(lotId)).toBe("210.00");
+    expect((await owner.get(url)).body.data.totals.earned).toBe("210.00");
+
+    const list = (await owner.get(`/api/v1/seasons/${id}/cutting-pay`)).body.data.masters;
+
+    expect(list).toHaveLength(1);
+    expect(list[0]).toMatchObject({ karigar: { name: "Cutter" }, settled: false, items: 2, missingRates: [] });
+
+    const csv = await owner.get(`${url}/export`);
+
+    expect(csv.status).toBe(200);
+    expect(csv.text).toContain("C Pics");
+    expect(csv.text).toContain("Polo");
+  });
+
+  it("settles into the ledger when the season ends, and takes it back when the Owner reopens it", async () => {
+    const { owner, id, masterId, articleId, teeArticleId, rate } = await season();
+    const end = (body: object) => owner.send("post", `/api/v1/seasons/${id}/end`, body);
+
+    expect((await end({})).body.error.message).toBe("Set the cutting rate first for: Polo (Cutter), Tee (Cutter).");
+    await rate(articleId, 2);
+    await rate(teeArticleId, 3);
+
+    const unstitched = await end({});
+
+    expect(unstitched.status).toBe(409);
+    expect(unstitched.body.error.message).toContain("not stitched yet: Cutter 84");
+
+    expect((await end({ payAtCut: true })).status).toBe(200);
+
+    const settled = (await owner.get(`/api/v1/seasons/${id}/cutting-pay/${masterId}`)).body.data;
+
+    // Polo 84 × 2 + Tee 84 × 3 (paid at the cut count) = 420; −500 + 420 − 350 = −430.
+    expect(settled).toMatchObject({ settled: true, paidAtCut: 84 });
+    expect(settled.totals).toMatchObject({ earned: "420.00", net: "-430.00" });
+
+    const ledger = async () =>
+      (await sql("SELECT type, amount::text AS amount FROM karigar_ledger WHERE source_type = 'SEASON' ORDER BY seq"))
+        .rows as { type: string; amount: string }[];
+
+    expect(await ledger()).toEqual([{ type: "EARNING", amount: "420.00" }]);
+    expect((await rate(articleId, 9)).status).toBe(409);
+
+    // Only the Owner reopens, with a reason.
+    await createUser({ email: "staff@garment.test", role: "STAFF" });
+    const staff = await loggedInClient("staff@garment.test");
+
+    expect((await staff.send("post", `/api/v1/seasons/${id}/reopen`, { reason: "Wrong rate" })).status).toBe(403);
+    expect((await owner.send("post", `/api/v1/seasons/${id}/reopen`, { reason: "" })).status).toBe(400);
+    expect((await owner.send("post", `/api/v1/seasons/${id}/reopen`, { reason: "Wrong rate" })).status).toBe(200);
+    expect(await ledger()).toEqual([
+      { type: "EARNING", amount: "420.00" },
+      { type: "EARNING_REVERSAL", amount: "-420.00" },
+    ]);
+    expect((await owner.get(`/api/v1/seasons/${id}/cutting-pay/${masterId}`)).body.data.settled).toBe(false);
+
+    // Ends again with the fixed rate.
+    await rate(articleId, 2.5);
+    expect((await end({ payAtCut: true })).status).toBe(200);
+    expect((await ledger()).at(-1)).toEqual({ type: "EARNING", amount: "462.00" });
+  });
+
+  it("refuses bad rates and people who may not see pay", async () => {
+    const { owner, id, masterId, articleId, rate } = await season();
+
+    expect((await rate(articleId, -1)).status).toBe(400);
+    expect((await rate(articleId, 1.234)).status).toBe(400);
+    expect((await owner.send("put", `/api/v1/seasons/${id}/rates`, { articleId: "nope", rate: 1 })).status).toBe(400);
+    expect((await owner.get(`/api/v1/seasons/not-a-uuid/cutting-pay`)).status).toBe(400);
+
+    await createUser({ email: "viewer@garment.test", role: "VIEWER" });
+    const viewer = await loggedInClient("viewer@garment.test");
+
+    expect((await viewer.get(`/api/v1/seasons/${id}/cutting-pay/${masterId}`)).status).toBe(403);
+    expect((await viewer.send("put", `/api/v1/seasons/${id}/rates`, { articleId, rate: 1 })).status).toBe(403);
+  });
+});

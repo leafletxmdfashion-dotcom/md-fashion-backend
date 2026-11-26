@@ -252,7 +252,7 @@ const CHECKS: Check[] = [
   {
     key: "money-cutting-pay",
     area: "Money",
-    check: "Cutting labour on lots = cutting masters' earnings",
+    check: "Cutting labour on lots = cutting masters' earnings (paid per cutting)",
     unit: "Rs",
     op: "equal",
     tolerance: 0,
@@ -260,7 +260,41 @@ const CHECKS: Check[] = [
       SELECT 'All cutting' AS label,
              (SELECT COALESCE(sum(amount), 0) FROM karigar_ledger
               WHERE source_type = 'CUTTING' AND type IN ('EARNING', 'EARNING_REVERSAL'))::text AS expected,
-             (SELECT COALESCE(sum(amount), 0) FROM lot_costs WHERE kind = 'CUTTING_LABOUR')::text AS actual`,
+             (SELECT COALESCE(sum(c.amount), 0) FROM lot_costs c JOIN cutting_batches b ON b.id = c.batch_id
+              WHERE c.kind = 'CUTTING_LABOUR' AND NOT b.season_pay)::text AS actual`,
+  },
+  {
+    key: "money-season-labour",
+    area: "Money",
+    check: "Cutting labour of a season-paid cutting = its season rate × pieces cut",
+    unit: "Rs",
+    op: "equal",
+    tolerance: 0,
+    sql: Prisma.sql`
+      SELECT 'CUT-' || lpad(b.number::text, 4, '0') AS label,
+             (CASE WHEN b.status = 'FINALIZED' THEN COALESCE(r.rate * b.total_accepted_pieces, 0) ELSE 0 END)::text AS expected,
+             COALESCE((SELECT sum(amount) FROM lot_costs WHERE batch_id = b.id AND kind = 'CUTTING_LABOUR'), 0)::text AS actual
+      FROM cutting_batches b
+      JOIN production_lots l ON l.id = b.lot_id
+      LEFT JOIN seasons s ON b.cutting_date BETWEEN s.start_date AND COALESCE(s.end_date, 'infinity')
+      LEFT JOIN season_rates r ON r.season_id = s.id AND r.article_id = l.article_id
+      WHERE b.season_pay AND b.status IN ('FINALIZED', 'REVERSED')`,
+  },
+  {
+    key: "money-season-pay",
+    area: "Money",
+    check: "Season pay in the ledger = each settled statement's lines (nothing once reopened)",
+    unit: "Rs",
+    op: "equal",
+    tolerance: 0,
+    sql: Prisma.sql`
+      SELECT s.id::text AS label,
+             (CASE WHEN s.status = 'POSTED'
+                   THEN (SELECT COALESCE(sum(amount), 0) FROM season_settlement_lines WHERE settlement_id = s.id)
+                   ELSE 0 END)::text AS expected,
+             (SELECT COALESCE(sum(amount), 0) FROM karigar_ledger
+              WHERE source_type = 'SEASON' AND source_id = s.id)::text AS actual
+      FROM season_settlements s`,
   },
   {
     key: "money-stitching-pay",

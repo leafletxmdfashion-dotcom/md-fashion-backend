@@ -136,6 +136,25 @@ async function wholeLoop() {
   });
   await post(owner, `/api/v1/godown/dispatches/${sent.id}/reverse`, { reason: "Returned" }, 200);
 
+  // The season: a cutting rate per item, then ended, paying pieces not yet stitched at the cut count.
+  const season = (await post(owner, "/api/v1/seasons", { name: "Garmi 2082", startDate: today })).season as {
+    id: string;
+  };
+  const { rates } = (await owner.get(`/api/v1/seasons/${season.id}/rates`)).body.data as {
+    rates: { articleId: string }[];
+  };
+
+  for (const [index, item] of rates.entries()) {
+    const set = await owner.send("put", `/api/v1/seasons/${season.id}/rates`, {
+      articleId: item.articleId,
+      rate: 1.5 + index,
+    });
+
+    expect(set.status, JSON.stringify(set.body)).toBe(200);
+  }
+
+  await post(owner, `/api/v1/seasons/${season.id}/end`, { payAtCut: true }, 200);
+
   return lot;
 }
 
