@@ -264,7 +264,8 @@ function monthStart(today: string, back: number): string {
  */
 async function overview(query: LotListQuery) {
   const filter = lotFilter(query);
-  const today = factoryToday();
+  // The trend ends at the end of the date filter (a past season), else today.
+  const today = typeof query.dateTo === "string" && query.dateTo < factoryToday() ? query.dateTo : factoryToday();
   const from = monthStart(today, 11);
   const [[totals], statuses, months] = await Promise.all([
     prisma.$queryRaw<

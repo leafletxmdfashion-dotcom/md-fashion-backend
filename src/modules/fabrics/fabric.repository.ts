@@ -90,6 +90,24 @@ const FABRIC_SELECT = Prisma.raw(`
 
 const FABRIC_FROM = Prisma.raw("FROM fabrics f JOIN fabric_stock s ON s.fabric_id = f.id");
 
+/**
+ * The stock row (alias s) as it stood at the end of a day, rebuilt from the ledger exactly as the
+ * fabric_stock triggers keep it: balance, movement count, and billed purchases for the average rate.
+ */
+function stockFrom(asOf: string | undefined): Prisma.Sql {
+  if (!asOf) return FABRIC_FROM;
+
+  return Prisma.sql`FROM fabrics f JOIN LATERAL (
+    SELECT f.id AS fabric_id, COALESCE(sum(m.qty_in - m.qty_out), 0) AS balance, count(m.id)::int AS movement_count,
+           COALESCE(sum(CASE m.type WHEN 'PURCHASE_IN' THEN 1 WHEN 'PURCHASE_REVERSAL' THEN -1 ELSE 0 END
+                        * (m.qty_in + m.qty_out)) FILTER (WHERE i.bill_status = 'BILLED'), 0) AS purchased_qty,
+           COALESCE(sum(CASE m.type WHEN 'PURCHASE_IN' THEN 1 WHEN 'PURCHASE_REVERSAL' THEN -1 ELSE 0 END
+                        * i.amount) FILTER (WHERE i.bill_status = 'BILLED'), 0) AS purchased_amount
+    FROM fabric_movements m LEFT JOIN fabric_inwards i ON i.id = m.inward_id
+    WHERE m.fabric_id = f.id AND m.movement_date <= ${asOf}::date
+  ) s ON true`;
+}
+
 // "Needs reorder" = out of stock, or at or below its reorder level.
 const NEEDS_REORDER = Prisma.raw("(s.balance <= 0 OR s.balance <= f.low_stock_threshold)");
 
@@ -235,6 +253,8 @@ export const fabricRepository = {
     if (query.search) clauses.push(Prisma.sql`f.search_text LIKE ${contains(query.search)}`);
     if (query.stock === "out") clauses.push(Prisma.sql`s.balance <= 0`);
     if (query.stock === "low") clauses.push(NEEDS_REORDER);
+    // A fabric first bought after the day did not exist yet.
+    if (query.asOf) clauses.push(Prisma.sql`EXISTS (SELECT 1 FROM fabric_movements e WHERE e.fabric_id = f.id AND e.movement_date <= ${query.asOf}::date)`);
     return clauses;
   },
 
@@ -244,15 +264,19 @@ export const fabricRepository = {
     // Reorder views put the most urgent first: lowest stock relative to its level.
     const fallback = query.stock ? "s.balance / nullif(f.low_stock_threshold, 0) ASC NULLS FIRST, f.name" : "f.name";
     const order = orderBy(FABRIC_COLUMNS, query, fallback, "f.code, f.id");
+    const from = stockFrom(query.asOf);
+    const existed = query.asOf
+      ? Prisma.sql`WHERE EXISTS (SELECT 1 FROM fabric_movements e WHERE e.fabric_id = f.id AND e.movement_date <= ${query.asOf}::date)`
+      : Prisma.empty;
     const [rows, [count], [summary]] = await Promise.all([
-      prisma.$queryRaw<FabricRow[]>`SELECT ${FABRIC_SELECT} ${FABRIC_FROM} ${filter} ${order} ${page(query)}`,
-      prisma.$queryRaw<{ total: number }[]>`SELECT count(*)::int AS total ${FABRIC_FROM} ${filter}`,
+      prisma.$queryRaw<FabricRow[]>`SELECT ${FABRIC_SELECT} ${from} ${filter} ${order} ${page(query)}`,
+      prisma.$queryRaw<{ total: number }[]>`SELECT count(*)::int AS total ${from} ${filter}`,
       prisma.$queryRaw<{ stock_value: number; fabrics: number; in_stock: number; reorder: number }[]>`
         SELECT COALESCE(sum(${Prisma.raw(STOCK_VALUE)}), 0)::float8 AS stock_value,
                count(*)::int AS fabrics,
                count(*) FILTER (WHERE s.balance > 0)::int AS in_stock,
                count(*) FILTER (WHERE ${NEEDS_REORDER})::int AS reorder
-        ${FABRIC_FROM}`,
+        ${from} ${existed}`,
     ]);
     return {
       fabrics: rows.map(toFabric),

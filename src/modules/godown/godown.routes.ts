@@ -66,6 +66,10 @@ const stockQuerySchema = z.object({
   articleId: z.uuid().optional(),
   // "true": only items with pieces in the godown; left out: every item with lots or stock.
   inStock: z.enum(["true", "false"]).optional(),
+  /** Stock as it stood at the end of this day (a past season's close). */
+  asOf: z.iso.date().optional(),
+  /** Start of the period the in/out summary covers. */
+  from: z.iso.date().optional(),
   ...rowQueryFields(STOCK_SPECS),
 });
 const stockHaystack = (row: StockItem) =>
@@ -73,10 +77,17 @@ const stockHaystack = (row: StockItem) =>
 
 async function stockRows(req: Request) {
   // SAFETY: column params are validated by the schema; their keys are dynamic.
-  const query = stockQuerySchema.parse(req.query) as RowQuery & { articleId?: string; inStock?: "true" | "false" };
+  const query = stockQuerySchema.parse(req.query) as RowQuery & {
+    articleId?: string;
+    inStock?: "true" | "false";
+    asOf?: string;
+    from?: string;
+  };
   const data = await godownService.stock({
     articleId: query.articleId,
     inStock: query.inStock,
+    asOf: query.asOf,
+    from: query.from,
     page: 1,
     pageSize: EXPORT_MAX + 1,
   });

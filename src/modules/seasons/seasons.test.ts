@@ -1,7 +1,7 @@
 import { beforeEach, describe, expect, it } from "vitest";
 
 import { karigar, post, stitchedLot, today } from "../../test/fixtures";
-import { createUser, loggedInClient, resetDatabase, sql, type TestClient } from "../../test/helpers";
+import { createUser, loggedInClient, resetDatabase, sql, TestClient } from "../../test/helpers";
 
 beforeEach(resetDatabase);
 
@@ -293,6 +293,51 @@ describe("seasons", () => {
     ]);
     // The documents themselves keep their dates in Summer.
     expect((await sql("SELECT pack_date::text AS day FROM packing_entries")).rows[0].day).toBe(daysAgo(25));
+  });
+
+  it("refuse anyone signed out, writes without the CSRF token, and odd input", async () => {
+    const client = await owner();
+    const id = (await start(client, {})).body.data.season.id as string;
+    const anonymous = new TestClient();
+
+    expect((await anonymous.get("/api/v1/seasons")).status).toBe(401);
+    expect((await anonymous.send("post", `/api/v1/seasons/${id}/end`, {})).status).toBe(401);
+
+    // Signed in, but no CSRF token: refused before anything runs.
+    const forged = await client.agent.post(`/api/v1/seasons/${id}/end`).send({});
+
+    expect(forged.status).toBe(403);
+    expect((await client.get(`/api/v1/seasons/${id}`)).body.data.season.status).toBe("OPEN");
+
+    // Bad ids, unknown fields, impossible dates and injection-shaped text are refused or stored as text.
+    expect((await client.get("/api/v1/seasons/not-a-uuid")).status).toBe(400);
+    expect((await client.get("/api/v1/seasons/00000000-0000-4000-8000-000000000000")).status).toBe(404);
+    expect((await client.send("patch", `/api/v1/seasons/${id}`, { status: "CLOSED" })).status).toBe(400);
+    expect((await client.send("post", `/api/v1/seasons/${id}/end`, { endDate: "2999-01-01" })).status).toBe(400);
+    expect((await client.send("post", `/api/v1/seasons/${id}/end`, { endDate: "31/12/2025" })).status).toBe(400);
+    expect((await start(client, { year: 1999 })).status).toBe(400);
+
+    const sly = await client.send("patch", `/api/v1/seasons/${id}`, { name: "Robert'); DROP TABLE seasons;--" });
+
+    expect(sly.status).toBe(200);
+    expect(sly.body.data.season.name).toBe("Robert'); DROP TABLE seasons;--");
+    expect((await sql("SELECT count(*)::int AS n FROM seasons")).rows[0].n).toBe(1);
+
+    // Season reads that take dates validate them too.
+    expect((await client.get("/api/v1/fabrics?asOf=yesterday")).status).toBe(400);
+    expect((await client.get("/api/v1/godown/stock?asOf=2026-13-40")).status).toBe(400);
+    expect((await client.get("/api/v1/payments/people?asOf=1;select")).status).toBe(400);
+  });
+
+  it("let only one of two simultaneous starts through", async () => {
+    const client = await owner();
+    const results = await Promise.all([
+      start(client, { name: "Summer 2082" }),
+      start(client, { name: "Winter 2082", kind: "WINTER" }),
+    ]);
+
+    expect(results.map((res) => res.status).sort()).toEqual([201, 409]);
+    expect((await sql("SELECT count(*)::int AS n FROM seasons WHERE status = 'OPEN'")).rows[0].n).toBe(1);
   });
 
   it("are seen by production staff and started or ended only by the Owner and Admin", async () => {

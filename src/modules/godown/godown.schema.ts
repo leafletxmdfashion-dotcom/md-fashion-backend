@@ -113,6 +113,10 @@ export const stockQuerySchema = z.object({
   pageSize: z.coerce.number().int().min(1).max(200).default(50),
   articleId: z.uuid().optional(),
   inStock: z.enum(["true", "false"]).optional(),
+  /** Stock as it stood at the end of this day (a past season's close), from the ledger. */
+  asOf: z.iso.date().optional(),
+  /** Start of the period the in/out summary covers (default: the month of asOf, or this month). */
+  from: z.iso.date().optional(),
 });
 
 export const movementListQuerySchema = z.object({

@@ -125,6 +125,10 @@ export const peopleQuerySchema = z.object({
   ...listPage,
   balance: z.enum(["owed", "owing", "settled"]).optional(),
   active: z.enum(["true", "false"]).optional(),
+  /** Balances as they stood at the end of this day (a past season's close). */
+  asOf: z.iso.date().optional(),
+  /** Start of the period the summary figures cover (default: the month of asOf, or this month). */
+  from: z.iso.date().optional(),
   ...columnQueryFields(PEOPLE_COLUMNS),
 });
 

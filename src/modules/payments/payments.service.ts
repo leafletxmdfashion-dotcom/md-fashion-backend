@@ -52,7 +52,7 @@ const ENTRIES = (karigarId?: string) => Prisma.sql`
   ${karigarId ? Prisma.sql`WHERE l.karigar_id = ${karigarId}::uuid` : Prisma.empty}`;
 
 /** Per person: balance and what it is made of. */
-const TOTALS = (karigarId?: string) => Prisma.sql`
+const TOTALS = (karigarId?: string, asOf?: string) => Prisma.sql`
   SELECT e.karigar_id, sum(e.amount) AS balance,
          COALESCE(sum(e.amount) FILTER (WHERE e.kind = 'EARNING'), 0) AS earned,
          COALESCE(-sum(e.amount) FILTER (WHERE e.kind = 'PAYMENT'), 0) AS paid,
@@ -61,7 +61,9 @@ const TOTALS = (karigarId?: string) => Prisma.sql`
          COALESCE(sum(e.amount) FILTER (WHERE e.kind = 'CREDIT'), 0) AS credits,
          COALESCE(sum(e.amount) FILTER (WHERE e.kind = 'RECOVERY'), 0) AS recovered,
          max(e.entry_date) AS last_date
-  FROM (${ENTRIES(karigarId)}) e GROUP BY e.karigar_id`;
+  FROM (${ENTRIES(karigarId)}) e
+  ${asOf ? Prisma.sql`WHERE e.entry_date <= ${asOf}::date` : Prisma.empty}
+  GROUP BY e.karigar_id`;
 
 interface TotalsRow {
   balance: string | null;
@@ -209,9 +211,16 @@ export const paymentsService = {
 
     if (query.active) clauses.push(Prisma.sql`k.active = ${query.active === "true"}`);
 
+    // Someone who joined after the day was not on the books yet.
+    if (query.asOf) {
+      clauses.push(Prisma.sql`(k.created_at < ${query.asOf}::date + 1
+        OR EXISTS (SELECT 1 FROM karigar_ledger x WHERE x.karigar_id = k.id AND x.entry_date <= ${query.asOf}::date))`);
+    }
+
     const filter = where(clauses);
-    const from = Prisma.sql`FROM karigars k LEFT JOIN (${TOTALS()}) t ON t.karigar_id = k.id`;
-    const month = `${factoryToday().slice(0, 7)}-01`;
+    const from = Prisma.sql`FROM karigars k LEFT JOIN (${TOTALS(undefined, query.asOf)}) t ON t.karigar_id = k.id`;
+    const end = query.asOf ?? factoryToday();
+    const month = query.from ?? `${end.slice(0, 7)}-01`;
 
     const [rows, [count], [summary]] = await Promise.all([
       prisma.$queryRaw<
@@ -239,7 +248,7 @@ export const paymentsService = {
                COALESCE(-sum(e.amount) FILTER (WHERE e.kind = 'PAYMENT'), 0)::text AS paid,
                COALESCE(-sum(e.amount) FILTER (WHERE e.kind = 'EXPENSE'), 0)::text AS expenses,
                COALESCE(-sum(e.amount) FILTER (WHERE e.kind = 'ADVANCE'), 0)::text AS advances
-        FROM (${ENTRIES()}) e WHERE e.entry_date >= ${month}::date`,
+        FROM (${ENTRIES()}) e WHERE e.entry_date BETWEEN ${month}::date AND ${end}::date`,
     ]);
 
     return {
