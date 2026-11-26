@@ -1,5 +1,5 @@
 import { env } from "../../config/env";
-import type { Db } from "../../db/prisma";
+import { afterCommit, type Db } from "../../db/prisma";
 import { generateToken, hashToken } from "../../lib/crypto";
 import { isPermission, OWNER_ROLE, PERMISSIONS, type Permission } from "../permissions/permission.types";
 import { sessionRepository } from "./session.repository";
@@ -21,6 +21,15 @@ const TOKEN_PATTERN = /^[A-Za-z0-9_-]{43}$/;
 const AUTH_CACHE_MS = env.isTest ? 0 : 10_000;
 const AUTH_CACHE_MAX = 5_000;
 const authCache = new Map<string, { auth: AuthContext; until: number }>();
+
+/**
+ * Drops every cached session now and again once the surrounding transaction commits: a request
+ * between the two would otherwise re-read the not-yet-revoked row and cache it for AUTH_CACHE_MS.
+ */
+function clearAuthCache(): void {
+  authCache.clear();
+  afterCommit(() => authCache.clear());
+}
 
 export interface IssuedSession {
   sessionId: string;
@@ -82,16 +91,16 @@ export const sessionService = {
 
   /** Drops every cached session, after anything that changes who may do what. */
   forgetCached(): void {
-    authCache.clear();
+    clearAuthCache();
   },
 
   revoke(db: Db, sessionId: string, reason: SessionRevokeReason): Promise<boolean> {
-    authCache.clear();
+    clearAuthCache();
     return sessionRepository.revokeById(db, sessionId, reason);
   },
 
   revokeOwned(db: Db, sessionId: string, userId: string, reason: SessionRevokeReason): Promise<boolean> {
-    authCache.clear();
+    clearAuthCache();
     return sessionRepository.revokeOwnedById(db, sessionId, userId, reason);
   },
 
@@ -99,13 +108,13 @@ export const sessionService = {
   // expired one, so a pre-login token can never be carried into the new session.
   async revokePresentedToken(db: Db, token: string | undefined, reason: SessionRevokeReason): Promise<void> {
     if (token && TOKEN_PATTERN.test(token)) {
-      authCache.clear();
+      clearAuthCache();
       await sessionRepository.revokeByTokenHash(db, hashToken(token), reason);
     }
   },
 
   revokeAllForUser(db: Db, userId: string, reason: SessionRevokeReason): Promise<number> {
-    authCache.clear();
+    clearAuthCache();
     return sessionRepository.revokeAllForUser(db, userId, reason);
   },
 
