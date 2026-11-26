@@ -565,13 +565,26 @@ describe("reversal", () => {
 
   it("11: is blocked once cut pieces have gone downstream", async () => {
     const { owner, fabricId, masterId } = await setup();
-    const { batch } = await newProduction(owner, fabricId, draft(masterId, [black("30.500")]));
+    const { lot, batch } = await newProduction(owner, fabricId, draft(masterId, [black("30.500")]));
 
     await owner.send("post", `/api/v1/cutting-batches/${batch.id}/finalize`);
-    // Stitching is not built yet; simulate it drawing pieces down.
-    await sql(
-      "UPDATE cutting_outputs SET available_for_stitching = available_for_stitching - 2 WHERE size_label = 'M'",
-    );
+
+    // Two of its M pieces go to a karigar for stitching.
+    const tailor = await owner.send("post", "/api/v1/karigars", {
+      name: "Tara Tailor",
+      category: "KARIGAR",
+      payMode: "PER_PIECE",
+      payRate: 0,
+    });
+    const issued = await owner.send("post", "/api/v1/stitching/issues", {
+      lotId: lot.id,
+      operation: "Full stitching",
+      rate: 10,
+      issueDate: today,
+      teams: [{ karigarId: tailor.body.data.karigar.id, lines: [{ sizeLabel: "M", quantity: 2 }] }],
+    });
+
+    expect(issued.status, JSON.stringify(issued.body)).toBe(201);
 
     const res = await owner.send("post", `/api/v1/cutting-batches/${batch.id}/reverse`, { reason: "Wrong marker" });
 

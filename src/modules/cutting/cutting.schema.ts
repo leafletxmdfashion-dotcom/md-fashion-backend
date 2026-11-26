@@ -214,7 +214,7 @@ function numberThaan<T extends { colours: { rolls: { thaan: string }[] }[] }>(dr
 /** What an article remembers as its cutting defaults. */
 export const markerDefaultsSchema = markerSchema.extend({ sizes: sizesSchema });
 
-const articleRef = z.union([
+export const articleRef = z.union([
   z.strictObject({ id: z.uuid("Choose an item.") }),
   z.strictObject({
     name: label(100, "item / design name"),

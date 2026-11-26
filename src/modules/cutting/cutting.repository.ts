@@ -51,11 +51,18 @@ export interface CalcInputs {
   colours: ColourInput[];
 }
 
+/** A cutting's fabric: its lot's. Only wastage lots have none, and they are never cut. */
+export function batchFabric<T>(batch: { lot: { fabric: T | null } }): T {
+  if (!batch.lot.fabric) throw new Error("A cutting lot without a fabric");
+
+  return batch.lot.fabric;
+}
+
 export function calcInputsOf(batch: BatchRecord): CalcInputs {
   return {
     marker: {
       // SAFETY: fabrics.unit has a CHECK constraint allowing only KG and METER.
-      unit: batch.lot.fabric.unit as QtyUnit,
+      unit: batchFabric(batch).unit as QtyUnit,
       widthM: dec(batch.widthM),
       lengthM: dec(batch.lengthM),
       gsm: dec(batch.gsm),
@@ -136,7 +143,7 @@ export async function writeDraft(tx: Prisma.TransactionClient, batch: BatchRecor
       if (stored.colourId !== colour.id || stored.thaan !== roll.thaan || !sameKg(stored.issuedKg.toFixed(), roll.issuedKg)) {
         throw fieldError(
           `${rollPath}.issuedKg`,
-          `Thaan ${stored.thaan} has been issued (${stored.issuedKg.toFixed()} ${batch?.lot.fabric.unit === "METER" ? "m" : "kg"}); its colour, number and weight are fixed. Record a return instead.`,
+          `Thaan ${stored.thaan} has been issued (${stored.issuedKg.toFixed()} ${batch?.lot.fabric?.unit === "METER" ? "m" : "kg"}); its colour, number and weight are fixed. Record a return instead.`,
         );
       }
     });
@@ -286,7 +293,8 @@ const LOT_FROM = Prisma.raw(`
   ) b ON b.lot_id = l.id`);
 
 export async function listLots(query: LotListQuery): Promise<{ lots: LotListItem[]; total: number }> {
-  const clauses = columnFilters(LOT_COLUMNS, query);
+  // Lots made from wastage live on the Stitching page's Wastage tab, not among cut lots.
+  const clauses = [...columnFilters(LOT_COLUMNS, query), Prisma.sql`l.source = 'CUTTING'`];
 
   if (query.search) clauses.push(Prisma.sql`l.search_text LIKE ${contains(query.search)}`);
 
