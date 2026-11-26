@@ -3,6 +3,7 @@ import { factoryToday } from "../../lib/business-date";
 import { AppError, ErrorCode, errors } from "../../lib/errors";
 import { columnFilters, contains, orderBy, page, where } from "../../lib/list-query";
 import { recordAudit } from "../audit/audit.service";
+import { assertLotOpenForWork } from "../costing/costing";
 import type { AuthContext, ClientMeta } from "../sessions/session.types";
 import { postRateDifference, rateHistory } from "../stitching/rate-change";
 import type { SetRateInput } from "../stitching/stitching.schema";
@@ -65,7 +66,7 @@ export function packingBalance(db: Tx | typeof prisma, lotId?: string) {
       WHERE true ${lot("e.lot_id")}
     )
     SELECT m.lot_id, m.size, sum(m.good)::int AS good, sum(m.packed)::int AS packed,
-           COALESCE((SELECT min(o.position) FROM cutting_outputs o WHERE o.lot_id = m.lot_id AND o.size_label = m.size), 999)::int AS position
+           COALESCE((SELECT min(p.position) FROM lot_made_pieces p WHERE p.lot_id = m.lot_id AND p.size_label = m.size), 999)::int AS position
     FROM moves m GROUP BY m.lot_id, m.size`;
 }
 
@@ -78,6 +79,8 @@ async function lockLot(tx: Tx, lotId: string) {
     SELECT id, lot_number, article_id, article_name, status FROM production_lots WHERE id = ${lotId}::uuid FOR UPDATE`;
 
   if (!lot) throw fieldError("lotId", "Choose a lot.");
+
+  assertLotOpenForWork(lot);
 
   return lot;
 }

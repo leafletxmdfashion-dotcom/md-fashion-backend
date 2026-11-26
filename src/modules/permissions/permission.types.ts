@@ -72,6 +72,11 @@ export const PERMISSION_GROUPS = [
         label: "Dispatch and adjust",
         description: "Dispatch goods, correct counts, reverse dispatches, merge items.",
       },
+      {
+        key: "godown.import",
+        label: "Import items",
+        description: "Record finished items bought from other vendors into the godown, and reverse them.",
+      },
     ],
   },
   {
@@ -122,12 +127,7 @@ export const PERMISSION_GROUPS = [
       {
         key: "settings.manage",
         label: "Manage settings",
-        description: "Company details, lot numbering, default reorder level and approval rules.",
-      },
-      {
-        key: "approvals.decide",
-        label: "Approve corrections",
-        description: "Approve or reject requests to reverse or adjust posted records.",
+        description: "Company details, lot numbering, default reorder level.",
       },
       {
         key: "audit.view",

@@ -98,8 +98,6 @@ model User {
   karigarEntries       KarigarLedgerEntry[]
   moneyEntryKinds      MoneyEntryKind[]
   settingsUpdated      AppSettings[]
-  approvalsRequested   ApprovalRequest[]        @relation("ApprovalRequestedBy")
-  approvalsDecided     ApprovalRequest[]        @relation("ApprovalDecidedBy")
   articlesCreated      Article[]
   lotsCreated          ProductionLot[]
   batchesCreated       CuttingBatch[]           @relation("BatchCreatedBy")
@@ -122,6 +120,10 @@ model User {
   godownMovements      GodownMovement[]
   permissionOverrides  UserPermissionOverride[] @relation("OverrideUser")
   overridesGranted     UserPermissionOverride[] @relation("OverrideCreatedBy")
+  wastageCreated       WastageEntry[]           @relation("WastageCreatedBy")
+  wastageReversed      WastageEntry[]           @relation("WastageReversedBy")
+  importsCreated       VendorImport[]           @relation("ImportCreatedBy")
+  importsReversed      VendorImport[]           @relation("ImportReversedBy")
 
   @@index([roleId, status], map: "users_role_status_idx")
   @@map("users")
@@ -399,25 +401,26 @@ model MoneyEntryKind {
 
 /// An item / design. name_key blocks names that differ only by case, spacing or punctuation.
 model Article {
-  id              String           @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
-  code            String           @unique
+  id              String             @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  code            String             @unique
   name            String
   /// Generated: name lower-cased with every non-alphanumeric removed; unique.
-  nameKey         String?          @unique(map: "articles_name_key_unique") @default(dbgenerated("lower(regexp_replace(name, '[^[:alnum:]]+'::text, ''::text, 'g'::text))")) @map("name_key")
-  defaultFabricId String?          @map("default_fabric_id") @db.Uuid
+  nameKey         String?            @unique(map: "articles_name_key_unique") @default(dbgenerated("lower(regexp_replace(name, '[^[:alnum:]]+'::text, ''::text, 'g'::text))")) @map("name_key")
+  defaultFabricId String?            @map("default_fabric_id") @db.Uuid
   /// Cutting defaults (measurements and size ratio); validated by the API.
-  defaultMarker   Json?            @map("default_marker")
-  active          Boolean          @default(true)
+  defaultMarker   Json?              @map("default_marker")
+  active          Boolean            @default(true)
   /// Generated: lower(code || ' ' || name), trigram-indexed for search.
-  searchText      String?          @default(dbgenerated("lower(((code || ' '::text) || name))")) @map("search_text")
-  createdById     String           @map("created_by") @db.Uuid
-  createdAt       DateTime         @default(now()) @map("created_at") @db.Timestamptz(6)
-  updatedAt       DateTime         @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(6)
-  defaultFabric   Fabric?          @relation(fields: [defaultFabricId], references: [id], onDelete: NoAction, onUpdate: NoAction)
-  createdBy       User             @relation(fields: [createdById], references: [id], onDelete: NoAction, onUpdate: NoAction)
+  searchText      String?            @default(dbgenerated("lower(((code || ' '::text) || name))")) @map("search_text")
+  createdById     String             @map("created_by") @db.Uuid
+  createdAt       DateTime           @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt       DateTime           @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(6)
+  defaultFabric   Fabric?            @relation(fields: [defaultFabricId], references: [id], onDelete: NoAction, onUpdate: NoAction)
+  createdBy       User               @relation(fields: [createdById], references: [id], onDelete: NoAction, onUpdate: NoAction)
   lots            ProductionLot[]
   godownMovements GodownMovement[]
   godownStock     GodownStock[]
+  importLines     VendorImportLine[]
 
   @@index([searchText(ops: raw("gin_trgm_ops"))], map: "articles_search_idx", type: Gin)
   @@map("articles")
@@ -433,11 +436,14 @@ model ProductionLot {
   articleId         String             @map("article_id") @db.Uuid
   articleCode       String             @map("article_code")
   articleName       String             @map("article_name")
-  fabricId          String             @map("fabric_id") @db.Uuid
+  /// Null only for a lot made from wastage (CHECK constraint).
+  fabricId          String?            @map("fabric_id") @db.Uuid
   productionDate    DateTime           @map("production_date") @db.Date
   targetQuantity    Int?               @map("target_quantity")
   /// DRAFT | ACTIVE | COMPLETED | CANCELLED (CHECK constraint)
   status            String             @default("DRAFT")
+  /// CUTTING | WASTAGE: made from wastage, no fabric (wastage_entries) (CHECK constraint)
+  source            String             @default("CUTTING")
   notes             String?
   /// Generated: lower(lot number, article code and name), trigram-indexed for search.
   searchText        String?            @default(dbgenerated("lower(((((lot_number || ' '::text) || article_code) || ' '::text) || article_name))")) @map("search_text")
@@ -445,7 +451,7 @@ model ProductionLot {
   createdAt         DateTime           @default(now()) @map("created_at") @db.Timestamptz(6)
   updatedAt         DateTime           @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(6)
   article           Article            @relation(fields: [articleId], references: [id], onDelete: NoAction, onUpdate: NoAction)
-  fabric            Fabric             @relation(fields: [fabricId], references: [id], onDelete: NoAction, onUpdate: NoAction)
+  fabric            Fabric?            @relation(fields: [fabricId], references: [id], onDelete: NoAction, onUpdate: NoAction)
   createdBy         User               @relation(fields: [createdById], references: [id], onDelete: NoAction, onUpdate: NoAction)
   batches           CuttingBatch[]
   movements         CuttingMovement[]
@@ -457,6 +463,7 @@ model ProductionLot {
   reworkItems       ReworkItem[]
   packingEntries    PackingEntry[]
   godownMovements   GodownMovement[]
+  wastageEntry      WastageEntry?
 
   @@index([productionDate(sort: Desc), createdAt(sort: Desc)], map: "production_lots_date_idx")
   @@index([searchText(ops: raw("gin_trgm_ops"))], map: "production_lots_search_idx", type: Gin)
@@ -972,13 +979,14 @@ model GodownMovement {
   articleId      String         @map("article_id") @db.Uuid
   sizeLabel      String         @map("size_label")
   movementDate   DateTime       @map("movement_date") @db.Date
-  /// PACKED_IN | PACKING_REVERSAL | DISPATCH | DISPATCH_REVERSAL | ADJUST_IN | ADJUST_OUT (CHECK constraint)
+  /// PACKED_IN | PACKING_REVERSAL | DISPATCH | DISPATCH_REVERSAL | ADJUST_IN | ADJUST_OUT | IMPORT_IN | IMPORT_REVERSAL (CHECK)
   type           String
   qtyIn          Int            @default(0) @map("qty_in")
   qtyOut         Int            @default(0) @map("qty_out")
   lotId          String?        @map("lot_id") @db.Uuid
   packingEntryId String?        @map("packing_entry_id") @db.Uuid
   dispatchId     String?        @map("dispatch_id") @db.Uuid
+  importId       String?        @map("import_id") @db.Uuid
   reason         String?
   createdById    String         @map("created_by") @db.Uuid
   createdAt      DateTime       @default(now()) @map("created_at") @db.Timestamptz(6)
@@ -986,12 +994,14 @@ model GodownMovement {
   lot            ProductionLot? @relation(fields: [lotId], references: [id], onDelete: NoAction, onUpdate: NoAction)
   packingEntry   PackingEntry?  @relation(fields: [packingEntryId], references: [id], onDelete: NoAction, onUpdate: NoAction)
   dispatch       Dispatch?      @relation(fields: [dispatchId], references: [id], onDelete: NoAction, onUpdate: NoAction)
+  vendorImport   VendorImport?  @relation(fields: [importId], references: [id], onDelete: NoAction, onUpdate: NoAction)
   createdBy      User           @relation(fields: [createdById], references: [id], onDelete: NoAction, onUpdate: NoAction)
 
   @@index([movementDate(sort: Desc), seq(sort: Desc)], map: "godown_movements_date_idx")
   @@index([articleId, sizeLabel], map: "godown_movements_article_idx")
   @@index([dispatchId], map: "godown_movements_dispatch_idx", where: raw("(dispatch_id IS NOT NULL)"))
   @@index([packingEntryId], map: "godown_movements_packing_idx", where: raw("(packing_entry_id IS NOT NULL)"))
+  @@index([importId], map: "godown_movements_import_idx", where: raw("(import_id IS NOT NULL)"))
   @@map("godown_movements")
 }
 
@@ -1041,8 +1051,6 @@ model AppSettings {
   defaultReorderLevel Decimal? @map("default_reorder_level") @db.Decimal(12, 3)
   /// Suggests the next lot number: {seq} (required) and {year}.
   lotNumberPattern    String   @default("LOT-{seq}") @map("lot_number_pattern")
-  approveAdjustments  Boolean  @default(false) @map("approve_adjustments")
-  approveReversals    Boolean  @default(false) @map("approve_reversals")
   updatedById         String?  @map("updated_by") @db.Uuid
   updatedAt           DateTime @default(now()) @map("updated_at") @db.Timestamptz(6)
   updatedBy           User?    @relation(fields: [updatedById], references: [id], onDelete: NoAction, onUpdate: NoAction)
@@ -1050,31 +1058,83 @@ model AppSettings {
   @@map("app_settings")
 }
 
-/// A correction waiting for (or decided by) an approver. Approving replays the screen's own reversal or
-/// adjustment as the approver. Never deleted.
-model ApprovalRequest {
-  id            String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
-  number        Int       @unique @default(autoincrement())
-  /// PURCHASE_REVERSAL | FABRIC_ADJUSTMENT | CUTTING_REVERSAL | STITCHING_ISSUE_REVERSAL | STITCHING_RECEIPT_REVERSAL |
-  /// PACKING_REVERSAL | DISPATCH_REVERSAL | GODOWN_ADJUSTMENT | PAYMENT_REVERSAL (CHECK constraint)
-  type          String
-  targetId      String    @map("target_id") @db.Uuid
-  payload       Json
-  title         String
-  change        String
-  reason        String
-  /// PENDING | APPROVED | REJECTED | CANCELLED (CHECK constraint)
-  status        String    @default("PENDING")
-  requestedById String    @map("requested_by") @db.Uuid
-  requestedAt   DateTime  @default(now()) @map("requested_at") @db.Timestamptz(6)
-  decidedById   String?   @map("decided_by") @db.Uuid
-  decidedAt     DateTime? @map("decided_at") @db.Timestamptz(6)
-  comment       String?
-  lastError     String?   @map("last_error")
-  requestedBy   User      @relation("ApprovalRequestedBy", fields: [requestedById], references: [id], onDelete: NoAction, onUpdate: NoAction)
-  decidedBy     User?     @relation("ApprovalDecidedBy", fields: [decidedById], references: [id], onDelete: NoAction, onUpdate: NoAction)
+/// Items made from wastage: a new lot (W-0001…) with no fabric, issued to a Jogadi or karigar at once.
+/// POSTED | REVERSED (CHECK constraint). Wastage itself is not weighed or costed.
+model WastageEntry {
+  id             String             @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  number         Int                @unique @default(autoincrement())
+  lotId          String             @unique @map("lot_id") @db.Uuid
+  entryDate      DateTime           @map("entry_date") @db.Date
+  pieces         Int
+  notes          String?
+  status         String             @default("POSTED")
+  reversedAt     DateTime?          @map("reversed_at") @db.Timestamptz(6)
+  reversedById   String?            @map("reversed_by") @db.Uuid
+  reversalReason String?            @map("reversal_reason")
+  createdById    String             @map("created_by") @db.Uuid
+  createdAt      DateTime           @default(now()) @map("created_at") @db.Timestamptz(6)
+  lot            ProductionLot      @relation(fields: [lotId], references: [id], onDelete: NoAction, onUpdate: NoAction)
+  createdBy      User               @relation("WastageCreatedBy", fields: [createdById], references: [id], onDelete: NoAction, onUpdate: NoAction)
+  reversedBy     User?              @relation("WastageReversedBy", fields: [reversedById], references: [id], onDelete: NoAction, onUpdate: NoAction)
+  lines          WastageEntryLine[]
 
-  @@unique([type, targetId], map: "approval_requests_open_idx", where: raw("((status = 'PENDING'::text) AND (type <> ALL (ARRAY['FABRIC_ADJUSTMENT'::text, 'GODOWN_ADJUSTMENT'::text])))"))
-  @@index([status, requestedAt(sort: Desc)], map: "approval_requests_status_idx")
-  @@map("approval_requests")
+  @@index([entryDate(sort: Desc), number(sort: Desc)], map: "wastage_entries_date_idx")
+  @@map("wastage_entries")
 }
+
+/// Pieces made per size, as typed. Unique (entry_id, lower(size_label)) is an expression index. Append-only.
+model WastageEntryLine {
+  id        String       @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  entryId   String       @map("entry_id") @db.Uuid
+  sizeLabel String       @map("size_label")
+  position  Int
+  quantity  Int
+  entry     WastageEntry @relation(fields: [entryId], references: [id], onDelete: NoAction, onUpdate: NoAction)
+
+  @@map("wastage_entry_lines")
+}
+
+/// Finished items bought from another vendor into the godown: one vendor bill (IM-0001…).
+/// POSTED | REVERSED (CHECK constraint). Its lines post IMPORT_IN godown movements.
+model VendorImport {
+  id             String             @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  number         Int                @unique @default(autoincrement())
+  importDate     DateTime           @map("import_date") @db.Date
+  vendor         String
+  billNo         String?            @map("bill_no")
+  notes          String?
+  pieces         Int
+  amount         Decimal            @db.Decimal(14, 2)
+  status         String             @default("POSTED")
+  reversedAt     DateTime?          @map("reversed_at") @db.Timestamptz(6)
+  reversedById   String?            @map("reversed_by") @db.Uuid
+  reversalReason String?            @map("reversal_reason")
+  createdById    String             @map("created_by") @db.Uuid
+  createdAt      DateTime           @default(now()) @map("created_at") @db.Timestamptz(6)
+  createdBy      User               @relation("ImportCreatedBy", fields: [createdById], references: [id], onDelete: NoAction, onUpdate: NoAction)
+  reversedBy     User?              @relation("ImportReversedBy", fields: [reversedById], references: [id], onDelete: NoAction, onUpdate: NoAction)
+  lines          VendorImportLine[]
+  movements      GodownMovement[]
+
+  @@index([importDate(sort: Desc), number(sort: Desc)], map: "vendor_imports_date_idx")
+  @@map("vendor_imports")
+}
+
+/// One item and size bought, at the bought rate. Only article_id may change (item merge).
+model VendorImportLine {
+  id        String       @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  importId  String       @map("import_id") @db.Uuid
+  articleId String       @map("article_id") @db.Uuid
+  sizeLabel String       @map("size_label")
+  position  Int
+  quantity  Int
+  rate      Decimal      @db.Decimal(12, 2)
+  amount    Decimal      @db.Decimal(14, 2)
+  import    VendorImport @relation(fields: [importId], references: [id], onDelete: NoAction, onUpdate: NoAction)
+  article   Article      @relation(fields: [articleId], references: [id], onDelete: NoAction, onUpdate: NoAction)
+
+  @@index([importId], map: "vendor_import_lines_import_idx")
+  @@index([articleId], map: "vendor_import_lines_article_idx")
+  @@map("vendor_import_lines")
+}
+

@@ -4,6 +4,7 @@ import type { RateLimiters } from "../lib/rate-limit";
 import { loadSession, requirePasswordChanged } from "../modules/auth/auth.middleware";
 import { authRoutes } from "../modules/auth/auth.routes";
 import { csrfProtection } from "../modules/auth/csrf";
+import { alertRoutes } from "../modules/alerts/alerts";
 import { articleRoutes } from "../modules/articles/article.routes";
 import { auditRoutes } from "../modules/audit/audit.routes";
 import { cuttingRoutes, lotRoutes } from "../modules/cutting/cutting.routes";
@@ -13,15 +14,16 @@ import { accessRoutes } from "../modules/permissions/access";
 import { teamRoutes } from "../modules/teams/teams";
 import { karigarRoutes } from "../modules/karigars/karigar.routes";
 import { godownRoutes } from "../modules/godown/godown.routes";
+import { importRoutes } from "../modules/godown/imports";
 import { packingRoutes } from "../modules/packing/packing.routes";
 import { paymentsRoutes } from "../modules/payments/payments.routes";
 import { roleRoutes } from "../modules/permissions/permission.routes";
 import { settingsRoutes } from "../modules/settings/settings";
 import { costingRoutes } from "../modules/costing/costing";
-import { approvalRoutes } from "../modules/approvals/approvals";
 import { reportRoutes } from "../modules/reports/reports";
 import { stitchingRoutes } from "../modules/stitching/stitching.routes";
 import { userRoutes } from "../modules/users/user.routes";
+import { wastageRoutes } from "../modules/wastage/wastage";
 
 export function apiRouter(limiters: RateLimiters): Router {
   const router = Router();
@@ -43,6 +45,7 @@ export function apiRouter(limiters: RateLimiters): Router {
   router.use("/access", accessRoutes());
   router.use("/audit-events", auditRoutes());
   router.use("/dashboard", dashboardRoutes());
+  router.use("/alerts", alertRoutes());
   router.use("/fabrics", fabricRoutes());
   router.use("/karigars", karigarRoutes());
   router.use("/articles", articleRoutes());
@@ -50,12 +53,13 @@ export function apiRouter(limiters: RateLimiters): Router {
   router.use("/cutting-batches", cuttingRoutes());
   router.use("/teams", teamRoutes());
   router.use("/stitching", stitchingRoutes());
+  router.use("/wastage", wastageRoutes());
   router.use("/packing", packingRoutes());
+  router.use("/godown/imports", importRoutes());
   router.use("/godown", godownRoutes());
   router.use("/payments", paymentsRoutes());
   router.use("/settings", settingsRoutes());
   router.use("/costing", costingRoutes());
-  router.use("/approvals", approvalRoutes());
   router.use("/reports", reportRoutes());
 
   return router;

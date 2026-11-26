@@ -5,6 +5,7 @@ import { factoryToday } from "../../lib/business-date";
 import { AppError, ErrorCode, errors } from "../../lib/errors";
 import { articleService } from "../articles/article.service";
 import { recordAudit } from "../audit/audit.service";
+import { completionOf } from "../costing/costing";
 import type { AuthContext, ClientMeta } from "../sessions/session.types";
 import {
   CALCULATION_VERSION,
@@ -24,6 +25,7 @@ import {
   type Totals,
 } from "./cutting.calc";
 import {
+  batchFabric,
   calcInputsOf,
   cutNumber,
   dec,
@@ -48,6 +50,8 @@ interface LockedLot {
   fabric_id: string;
   article_id: string;
   target_quantity: number | null;
+  /** CUTTING | WASTAGE */
+  source: string;
 }
 
 const kg = (micro: bigint) => toDecimal(micro, 6);
@@ -68,7 +72,7 @@ function validationError(issues: Issue[]): AppError {
 // Lock order everywhere: lot, then batch, then fabric. Writes to one lot are serialized.
 async function lockLot(tx: Tx, lotId: string): Promise<LockedLot> {
   const [lot] = await tx.$queryRaw<LockedLot[]>`
-    SELECT id, lot_number, status, fabric_id, article_id, target_quantity
+    SELECT id, lot_number, status, fabric_id, article_id, target_quantity, source
     FROM production_lots WHERE id = ${lotId}::uuid FOR UPDATE`;
 
   if (!lot) throw errors.notFound("Production lot");
@@ -83,10 +87,19 @@ function assertLotOpen(lot: LockedLot): void {
   if (lot.status === "CANCELLED") throw errors.conflict(`${lot.lot_number} is cancelled.`);
 }
 
+/** A lot made from wastage has no cutting of its own. */
+function assertCuttable(lot: Pick<LockedLot, "lot_number" | "source">, path?: string): void {
+  if (lot.source !== "WASTAGE") return;
+
+  const message = `${lot.lot_number} was made from wastage and cannot be cut. Use another lot number.`;
+
+  throw path ? fieldError(path, message) : errors.conflict(message);
+}
+
 /** Locks a batch and its lot in one statement, then loads the batch in one more. */
 async function lockBatch(tx: Tx, batchId: string): Promise<{ lot: LockedLot; batch: BatchRecord }> {
   const [lot] = await tx.$queryRaw<LockedLot[]>`
-    SELECT l.id, l.lot_number, l.status, l.fabric_id, l.article_id, l.target_quantity
+    SELECT l.id, l.lot_number, l.status, l.fabric_id, l.article_id, l.target_quantity, l.source
     FROM cutting_batches b JOIN production_lots l ON l.id = b.lot_id
     WHERE b.id = ${batchId}::uuid
     FOR UPDATE OF l, b`;
@@ -490,13 +503,17 @@ async function lotDetail(id: string, showCost: boolean) {
     targetQuantity: lot.targetQuantity,
     notes: lot.notes,
     article: { id: lot.articleId, code: lot.articleCode, name: lot.articleName },
-    fabric: {
-      id: lot.fabric.id,
-      code: lot.fabric.code,
-      name: lot.fabric.name,
-      unit: lot.fabric.unit,
-      balanceKg: lot.fabric.stock?.balance.toFixed() ?? "0",
-    },
+    /** Null for a lot made from wastage. */
+    fabric: lot.fabric
+      ? {
+          id: lot.fabric.id,
+          code: lot.fabric.code,
+          name: lot.fabric.name,
+          unit: lot.fabric.unit,
+          balanceKg: lot.fabric.stock?.balance.toFixed() ?? "0",
+        }
+      : null,
+    source: lot.source,
     createdBy: lot.createdBy.name,
     createdAt: lot.createdAt,
     batches: batches.batches,
@@ -567,10 +584,12 @@ export const lotService = {
       await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext('production_lots.number'))`;
 
       const [existing] = await tx.$queryRaw<LockedLot[]>`
-        SELECT id, lot_number, status, fabric_id, article_id, target_quantity
+        SELECT id, lot_number, status, fabric_id, article_id, target_quantity, source
         FROM production_lots WHERE lot_key = lower(btrim(${input.lotNumber})) FOR UPDATE`;
 
       if (existing) {
+        assertCuttable(existing, "lotNumber");
+
         if (existing.status !== "DRAFT" && existing.status !== "ACTIVE") {
           throw fieldError(
             "lotNumber",
@@ -647,6 +666,11 @@ export const lotService = {
       const lot = await lockLot(tx, id);
       const batches = await tx.cuttingBatch.groupBy({ by: ["status"], where: { lotId: id }, _count: true });
 
+      // Its pieces, kilograms and cost belong to a wastage entry: undo that entry instead.
+      if (lot.source === "WASTAGE" && (input.status === "CANCELLED" || input.fabricId !== undefined)) {
+        throw errors.conflict(`${lot.lot_number} was made from wastage. Reverse its entry on the Wastage tab.`);
+      }
+
       const count = (...statuses: string[]) =>
         batches.filter((row) => statuses.includes(row.status)).reduce((sum, row) => sum + row._count, 0);
 
@@ -671,9 +695,10 @@ export const lotService = {
           });
         }
       } else if (input.status === "COMPLETED") {
-        if (lot.status !== "ACTIVE") throw errors.conflict("Only an active lot can be completed.");
+        // Same rules as the Costing page: nothing that can still add cost may be open.
+        const check = await completionOf(tx, id);
 
-        if (count("DRAFT", "ISSUED") > 0) throw errors.conflict("Finalize or delete the open cutting batches first.");
+        if (!check.canComplete) throw errors.conflict(check.blockers.join(" "));
       } else if (input.status === "ACTIVE") {
         if (lot.status !== "COMPLETED") throw errors.conflict("Only a completed lot can be reopened.");
       } else {
@@ -831,7 +856,7 @@ async function finalizeLocked(
         colour: colour.name,
         thaan: roll.thaan,
         movementDate: batch.cuttingDate,
-        unit: batch.lot.fabric.unit,
+        unit: batchFabric(batch).unit,
         createdById: actor.user.id,
       };
 
@@ -1025,6 +1050,7 @@ export const cuttingService = {
       const lot = await lockLot(tx, lotId);
 
       assertLotOpen(lot);
+      assertCuttable(lot);
 
       return createBatch(tx, actor, lot, draft, meta);
     });
@@ -1190,7 +1216,7 @@ export const cuttingService = {
             fromState: "CUTTING",
             toState: "STORE",
             quantity: held,
-            unit: batch.lot.fabric.unit,
+            unit: batchFabric(batch).unit,
             reason,
             createdById: actor.user.id,
           })),

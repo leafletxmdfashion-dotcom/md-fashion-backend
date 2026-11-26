@@ -3,6 +3,7 @@ import { factoryToday } from "../../lib/business-date";
 import { AppError, ErrorCode, errors } from "../../lib/errors";
 import { columnFilters, contains, orderBy, page, where } from "../../lib/list-query";
 import { recordAudit } from "../audit/audit.service";
+import { assertLotOpenForWork } from "../costing/costing";
 import { packingBalance } from "../packing/packing.service";
 import type { AuthContext, ClientMeta } from "../sessions/session.types";
 import {
@@ -34,6 +35,8 @@ export const issueNumber = (number: number) => `SI-${String(number).padStart(4, 
 export const receiptNumber = (number: number) => `SR-${String(number).padStart(4, "0")}`;
 
 export const reworkNumber = (number: number) => `RW-${String(number).padStart(4, "0")}`;
+
+export const wastageNumber = (number: number) => `WU-${String(number).padStart(4, "0")}`;
 
 function fieldError(path: string, message: string): AppError {
   return new AppError(400, ErrorCode.VALIDATION_ERROR, message, { [path]: [message] });
@@ -100,6 +103,8 @@ async function lockLot(tx: Tx, lotId: string, path = "lotId") {
     SELECT id, lot_number, status FROM production_lots WHERE id = ${lotId}::uuid FOR UPDATE`;
 
   if (!lot) throw fieldError(path, "Choose a lot.");
+
+  assertLotOpenForWork(lot);
 
   return lot;
 }
@@ -300,6 +305,158 @@ function receiptSplit(
   return { method, amounts: result.amounts };
 }
 
+/**
+ * Checks the teams and karigars and posts one issue per team. With `draw`, the pieces come out of
+ * the lot's finalized cutting output (refused beyond what is waiting); a wastage lot's pieces are
+ * made and issued in one go, so nothing is drawn. Call inside a transaction with the lot locked.
+ */
+export async function createIssues(
+  tx: Tx,
+  actor: AuthContext,
+  meta: ClientMeta,
+  lot: { id: string; lot_number: string },
+  input: Omit<IssueInput, "lotId">,
+  draw: boolean,
+): Promise<string[]> {
+  const teamIds = input.teams.flatMap((entry) => (entry.teamId ? [entry.teamId] : []));
+  const karigarIds = input.teams.flatMap((entry) => (entry.karigarId ? [entry.karigarId] : []));
+  const teams = await tx.jogadiTeam.findMany({
+    where: { id: { in: teamIds }, kind: "JOGADI" },
+    select: {
+      id: true,
+      name: true,
+      active: true,
+      members: {
+        where: { leftAt: null },
+        orderBy: { joinedAt: "asc" },
+        select: { karigarId: true, karigar: { select: { name: true } } },
+      },
+    },
+  });
+  const karigars = await tx.karigar.findMany({
+    where: { id: { in: karigarIds } },
+    select: { id: true, name: true, active: true },
+  });
+  const teamById = new Map(teams.map((team) => [team.id, team]));
+  const karigarById = new Map(karigars.map((karigar) => [karigar.id, karigar]));
+  // A karigar on their own and as a member of a chosen team would be paid twice for one lot split.
+  const inTeams = new Map(
+    teams.flatMap((team) => team.members.map((member) => [member.karigarId, team.name] as const)),
+  );
+
+  input.teams.forEach((entry, index) => {
+    if (entry.karigarId) {
+      const karigar = karigarById.get(entry.karigarId);
+
+      if (!karigar?.active) throw fieldError(`teams.${index}.teamId`, "Choose an active karigar.");
+
+      const team = inTeams.get(karigar.id);
+
+      if (team) throw fieldError(`teams.${index}.teamId`, `${karigar.name} is already in ${team}, chosen above.`);
+
+      return;
+    }
+
+    const team = teamById.get(entry.teamId!);
+
+    if (!team?.active) throw fieldError(`teams.${index}.teamId`, "Choose an active Jogadi team.");
+
+    if (team.members.length === 0) {
+      throw fieldError(`teams.${index}.teamId`, `${team.name} has no members. Add them in Teams.`);
+    }
+  });
+
+  if (draw) {
+    const outputs = await lockOutputs(tx, lot.id);
+    const updates = new Map<string, number>();
+
+    input.teams.forEach((entry, teamIndex) => {
+      entry.lines.forEach((line, index) => {
+        const matching = outputs.filter((output) => feeds(output, line));
+        const available = matching.reduce((sum, output) => sum + (updates.get(output.id) ?? output.available), 0);
+        const label = lineLabel(line.colour, line.sizeLabel);
+
+        if (line.quantity > available) {
+          throw fieldError(
+            `teams.${teamIndex}.lines.${index}.quantity`,
+            available === 0
+              ? `No more ${label} pieces of ${lot.lot_number} are waiting for stitching.`
+              : `Only ${pcs(available)} of ${label} ${input.teams.length > 1 ? "are left for this team" : "are waiting for stitching"}.`,
+          );
+        }
+
+        let left = line.quantity;
+
+        for (const output of matching) {
+          const current = updates.get(output.id) ?? output.available;
+          const take = Math.min(current, left);
+
+          if (take > 0) updates.set(output.id, current - take);
+
+          left -= take;
+        }
+      });
+    });
+
+    await setAvailable(tx, updates);
+  }
+
+  const created: string[] = [];
+
+  for (const entry of input.teams) {
+    // SAFETY: validated above: a solo karigar or an active team with members.
+    const solo = entry.karigarId ? karigarById.get(entry.karigarId)! : null;
+    const team = entry.teamId ? teamById.get(entry.teamId)! : null;
+    const members = solo
+      ? [{ karigarId: solo.id, karigarName: solo.name }]
+      : team!.members.map((member) => ({ karigarId: member.karigarId, karigarName: member.karigar.name }));
+
+    const issue = await tx.stitchingIssue.create({
+      data: {
+        lotId: lot.id,
+        teamId: team?.id ?? null,
+        karigarId: solo?.id ?? null,
+        teamName: solo?.name ?? team!.name,
+        operation: input.operation,
+        rate: input.rate,
+        // Teams have no shares: earnings split equally (a receipt may still split by amount).
+        splitMethod: "EQUAL",
+        issueDate: new Date(input.issueDate),
+        notes: input.notes,
+        createdById: actor.user.id,
+        lines: {
+          createMany: {
+            data: entry.lines.map((line, position) => ({
+              colour: line.colour,
+              sizeLabel: line.sizeLabel,
+              position,
+              quantity: line.quantity,
+            })),
+          },
+        },
+        members: { createMany: { data: members } },
+      },
+      select: { id: true },
+    });
+
+    await recordAudit(tx, {
+      type: "STITCHING_ISSUED",
+      ...audit(actor, meta),
+      metadata: {
+        issueId: issue.id,
+        lotId: lot.id,
+        teamId: team?.id ?? null,
+        karigarId: solo?.id ?? null,
+        ratePending: input.rate === null,
+        pieces: entry.lines.reduce((sum, line) => sum + line.quantity, 0),
+      },
+    });
+    created.push(issue.id);
+  }
+
+  return created;
+}
+
 export const stitchingService = {
   /** Lots with cut pieces still waiting for stitching, for the issue form. */
   async availableLots(search: string | undefined) {
@@ -344,10 +501,9 @@ export const stitchingService = {
       }[]
     >`
       WITH cut AS (
-        SELECT o.size_label AS size, min(b.number) AS batch, min(o.position) AS position,
-               sum(o.accepted_quantity)::int AS cut, sum(o.available_for_stitching)::int AS unissued
-        FROM cutting_outputs o JOIN cutting_batches b ON b.id = o.batch_id AND b.status = 'FINALIZED'
-        WHERE o.lot_id = ${lotId}::uuid GROUP BY 1
+        SELECT size_label AS size, min(batch_number) AS batch, min(position) AS position,
+               sum(made)::int AS cut, sum(unissued)::int AS unissued
+        FROM lot_made_pieces WHERE lot_id = ${lotId}::uuid GROUP BY 1
       ), issued AS (
         SELECT l.size_label AS size, sum(l.quantity)::int AS issued, sum(l.received)::int AS received
         FROM stitching_issue_lines l JOIN stitching_issues i ON i.id = l.issue_id AND i.status = 'POSTED'
@@ -587,141 +743,14 @@ export const stitchingService = {
 
       if (lot.status === "CANCELLED") throw fieldError("lotId", `${lot.lot_number} is cancelled.`);
 
-      const teamIds = input.teams.flatMap((entry) => (entry.teamId ? [entry.teamId] : []));
-      const karigarIds = input.teams.flatMap((entry) => (entry.karigarId ? [entry.karigarId] : []));
-      const teams = await tx.jogadiTeam.findMany({
-        where: { id: { in: teamIds }, kind: "JOGADI" },
-        select: {
-          id: true,
-          name: true,
-          active: true,
-          members: {
-            where: { leftAt: null },
-            orderBy: { joinedAt: "asc" },
-            select: { karigarId: true, karigar: { select: { name: true } } },
-          },
-        },
-      });
-      const karigars = await tx.karigar.findMany({
-        where: { id: { in: karigarIds } },
-        select: { id: true, name: true, active: true },
-      });
-      const teamById = new Map(teams.map((team) => [team.id, team]));
-      const karigarById = new Map(karigars.map((karigar) => [karigar.id, karigar]));
-      // A karigar on their own and as a member of a chosen team would be paid twice for one lot split.
-      const inTeams = new Map(
-        teams.flatMap((team) => team.members.map((member) => [member.karigarId, team.name] as const)),
-      );
+      const [source] = await tx.$queryRaw<{ source: string }[]>`
+        SELECT source FROM production_lots WHERE id = ${lot.id}::uuid`;
 
-      input.teams.forEach((entry, index) => {
-        if (entry.karigarId) {
-          const karigar = karigarById.get(entry.karigarId);
-
-          if (!karigar?.active) throw fieldError(`teams.${index}.teamId`, "Choose an active karigar.");
-
-          const team = inTeams.get(karigar.id);
-
-          if (team) throw fieldError(`teams.${index}.teamId`, `${karigar.name} is already in ${team}, chosen above.`);
-
-          return;
-        }
-
-        const team = teamById.get(entry.teamId!);
-
-        if (!team?.active) throw fieldError(`teams.${index}.teamId`, "Choose an active Jogadi team.");
-
-        if (team.members.length === 0) {
-          throw fieldError(`teams.${index}.teamId`, `${team.name} has no members. Add them in Teams.`);
-        }
-      });
-
-      const outputs = await lockOutputs(tx, lot.id);
-      const updates = new Map<string, number>();
-
-      input.teams.forEach((entry, teamIndex) => {
-        entry.lines.forEach((line, index) => {
-          const matching = outputs.filter((output) => feeds(output, line));
-          const available = matching.reduce((sum, output) => sum + (updates.get(output.id) ?? output.available), 0);
-          const label = lineLabel(line.colour, line.sizeLabel);
-
-          if (line.quantity > available) {
-            throw fieldError(
-              `teams.${teamIndex}.lines.${index}.quantity`,
-              available === 0
-                ? `No more ${label} pieces of ${lot.lot_number} are waiting for stitching.`
-                : `Only ${pcs(available)} of ${label} ${input.teams.length > 1 ? "are left for this team" : "are waiting for stitching"}.`,
-            );
-          }
-
-          let left = line.quantity;
-
-          for (const output of matching) {
-            const current = updates.get(output.id) ?? output.available;
-            const take = Math.min(current, left);
-
-            if (take > 0) updates.set(output.id, current - take);
-
-            left -= take;
-          }
-        });
-      });
-
-      await setAvailable(tx, updates);
-
-      const created: string[] = [];
-
-      for (const entry of input.teams) {
-        // SAFETY: validated above: a solo karigar or an active team with members.
-        const solo = entry.karigarId ? karigarById.get(entry.karigarId)! : null;
-        const team = entry.teamId ? teamById.get(entry.teamId)! : null;
-        const members = solo
-          ? [{ karigarId: solo.id, karigarName: solo.name }]
-          : team!.members.map((member) => ({ karigarId: member.karigarId, karigarName: member.karigar.name }));
-
-        const issue = await tx.stitchingIssue.create({
-          data: {
-            lotId: lot.id,
-            teamId: team?.id ?? null,
-            karigarId: solo?.id ?? null,
-            teamName: solo?.name ?? team!.name,
-            operation: input.operation,
-            rate: input.rate,
-            // Teams have no shares: earnings split equally (a receipt may still split by amount).
-            splitMethod: "EQUAL",
-            issueDate: new Date(input.issueDate),
-            notes: input.notes,
-            createdById: actor.user.id,
-            lines: {
-              createMany: {
-                data: entry.lines.map((line, position) => ({
-                  colour: line.colour,
-                  sizeLabel: line.sizeLabel,
-                  position,
-                  quantity: line.quantity,
-                })),
-              },
-            },
-            members: { createMany: { data: members } },
-          },
-          select: { id: true },
-        });
-
-        await recordAudit(tx, {
-          type: "STITCHING_ISSUED",
-          ...audit(actor, meta),
-          metadata: {
-            issueId: issue.id,
-            lotId: lot.id,
-            teamId: team?.id ?? null,
-            karigarId: solo?.id ?? null,
-            ratePending: input.rate === null,
-            pieces: entry.lines.reduce((sum, line) => sum + line.quantity, 0),
-          },
-        });
-        created.push(issue.id);
+      if (source?.source === "WASTAGE") {
+        throw fieldError("lotId", `${lot.lot_number} was made from wastage; its pieces were issued when it was made.`);
       }
 
-      return created;
+      return createIssues(tx, actor, meta, lot, input, true);
     });
 
     const showMoney = actor.user.permissions.has("costing.view");
@@ -735,6 +764,14 @@ export const stitchingService = {
       const issue = await lockIssue(tx, id);
 
       if (issue.status === "REVERSED") throw errors.conflict(`${issueNumber(issue.number)} has already been reversed.`);
+
+      const wastage = await tx.wastageEntry.findUnique({ where: { lotId: issue.lot_id }, select: { number: true } });
+
+      if (wastage) {
+        throw errors.conflict(
+          `${issue.lot_number} was made from wastage. Reverse ${wastageNumber(wastage.number)} on the Wastage tab instead.`,
+        );
+      }
 
       const lines = await tx.stitchingIssueLine.findMany({ where: { issueId: id } });
 
