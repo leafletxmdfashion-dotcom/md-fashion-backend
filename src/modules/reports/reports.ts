@@ -8,6 +8,8 @@ import { errors } from "../../lib/errors";
 import { CATEGORY_LABEL, label } from "../../lib/labels";
 import { can } from "../../lib/request";
 import { requireAuth } from "../auth/auth.middleware";
+import { stockValues } from "../godown/godown.service";
+import { reconcile } from "./reconciliation";
 import { requirePermission } from "../permissions/permission.middleware";
 import type { Permission } from "../permissions/permission.types";
 
@@ -187,10 +189,8 @@ const REPORTS: Report[] = [
       (
         await prisma.$queryRaw<Row[]>`
           SELECT l.lot_number AS lot, l.article_name AS item, initcap(l.status) AS status,
-            (SELECT COALESCE(sum(o.accepted_quantity), 0) FROM cutting_outputs o
-              JOIN cutting_batches b ON b.id = o.batch_id AND b.status = 'FINALIZED' WHERE o.lot_id = l.id)::int AS cut,
-            (SELECT COALESCE(sum(o.available_for_stitching), 0) FROM cutting_outputs o
-              JOIN cutting_batches b ON b.id = o.batch_id AND b.status = 'FINALIZED' WHERE o.lot_id = l.id)::int AS unissued,
+            (SELECT COALESCE(sum(m.made), 0) FROM lot_made_pieces m WHERE m.lot_id = l.id)::int AS cut,
+            (SELECT COALESCE(sum(m.unissued), 0) FROM lot_made_pieces m WHERE m.lot_id = l.id)::int AS unissued,
             (SELECT COALESCE(sum(il.quantity - il.received), 0) FROM stitching_issue_lines il
               JOIN stitching_issues i ON i.id = il.issue_id AND i.status = 'POSTED' WHERE i.lot_id = l.id)::int AS "withJogadi",
             ((SELECT COALESCE(sum(good), 0) FROM stitching_receipts WHERE lot_id = l.id AND status = 'POSTED')
@@ -404,7 +404,9 @@ const REPORTS: Report[] = [
     key: "finished-goods",
     group: "Finishing",
     title: "Finished goods stock",
-    description: "Packed pieces in the godown now, by item and size.",
+    description:
+      "Pieces in the godown now, made and imported, by item and size, with their value at cost (weighted average of " +
+      "each lot's cost per packed piece and each import's bill rate).",
     permission: "godown.view",
     dated: false,
     byLot: false,
@@ -413,12 +415,30 @@ const REPORTS: Report[] = [
       { key: "code", label: "Code", type: "text" },
       { key: "size", label: "Size", type: "text" },
       { key: "inGodown", label: "In godown", type: "number", total: true },
+      { key: "avgCost", label: "Cost per piece", type: "money", money: true },
+      { key: "value", label: "Value at cost", type: "money", money: true, total: true },
+      { key: "basis", label: "Cost basis", type: "text", money: true },
     ],
-    rows: () =>
-      prisma.$queryRaw<Row[]>`
-        SELECT a.name AS item, a.code, s.size_label AS size, s.balance AS "inGodown"
-        FROM godown_stock s JOIN articles a ON a.id = s.article_id
-        WHERE s.balance <> 0 ORDER BY a.name, s.size_label`,
+    rows: async () => {
+      const [rows, values] = await Promise.all([
+        prisma.$queryRaw<{ article_id: string; item: string; code: string; size: string; inGodown: number }[]>`
+          SELECT s.article_id, a.name AS item, a.code, s.size_label AS size, s.balance AS "inGodown"
+          FROM godown_stock s JOIN articles a ON a.id = s.article_id
+          WHERE s.balance <> 0 ORDER BY a.name, s.size_label`,
+        stockValues(),
+      ]);
+
+      return rows.map(({ article_id, ...row }) => {
+        const cost = values.get(`${article_id}|${row.size}`);
+
+        return {
+          ...row,
+          avgCost: cost?.avgCost === null || cost?.avgCost === undefined ? null : Number(cost.avgCost),
+          value: cost?.value === null || cost?.value === undefined ? null : Number(cost.value),
+          basis: !cost?.avgCost ? "No cost (counted in)" : cost.provisional ? "Provisional (lot open)" : "Final",
+        };
+      });
+    },
   },
   {
     key: "dispatches",
@@ -525,30 +545,101 @@ const REPORTS: Report[] = [
       })),
   },
   {
-    key: "approvals-history",
-    group: "Management",
-    title: "Approvals history",
-    description: "Corrections asked for in the period and how they were decided.",
-    permission: "approvals.decide",
+    key: "wastage-items",
+    group: "Production",
+    title: "Items made from wastage",
+    description:
+      "Items made from wastage in the period: pieces, who stitched them, how far they got and the work cost so far.",
+    permission: "stitching.view",
     dated: true,
     byLot: false,
     columns: [
-      { key: "date", label: "Asked on", type: "date" },
-      { key: "record", label: "Record", type: "text" },
-      { key: "change", label: "Change", type: "text" },
-      { key: "reason", label: "Reason", type: "text" },
-      { key: "askedBy", label: "Asked by", type: "text" },
+      { key: "date", label: "Date", type: "date" },
+      { key: "number", label: "No.", type: "text" },
+      { key: "lot", label: "Lot", type: "text" },
+      { key: "item", label: "Item", type: "text" },
+      { key: "pieces", label: "Pieces made", type: "number", total: true },
+      { key: "team", label: "Jogadi", type: "text" },
+      { key: "good", label: "Good", type: "number", total: true },
+      { key: "packed", label: "Packed", type: "number", total: true },
+      { key: "cost", label: "Cost so far", type: "money", money: true, total: true },
       { key: "status", label: "Status", type: "text" },
-      { key: "decidedBy", label: "Decided by", type: "text" },
     ],
     rows: (filters) =>
       prisma.$queryRaw<Row[]>`
-        SELECT (a.requested_at AT TIME ZONE 'Asia/Kathmandu')::date::text AS date, a.title AS record,
-               a.change, a.reason, u.name AS "askedBy", initcap(a.status) AS status, d.name AS "decidedBy"
-        FROM approval_requests a JOIN users u ON u.id = a.requested_by LEFT JOIN users d ON d.id = a.decided_by
-        WHERE (a.requested_at AT TIME ZONE 'Asia/Kathmandu')::date
-              BETWEEN ${filters.from}::date AND ${filters.to}::date
-        ORDER BY a.requested_at DESC`,
+        SELECT e.entry_date::text AS date, 'WU-' || lpad(e.number::text, 4, '0') AS number, l.lot_number AS lot,
+               l.article_name AS item, e.pieces,
+               (SELECT COALESCE(sum(amount), 0) FROM lot_costs WHERE lot_id = l.id)::float8 AS cost, (SELECT team_name FROM stitching_issues WHERE lot_id = l.id ORDER BY number LIMIT 1) AS team,
+               ((SELECT COALESCE(sum(good), 0) FROM stitching_receipts WHERE lot_id = l.id AND status = 'POSTED')
+                 + (SELECT COALESCE(sum(recovered), 0) FROM rework_items WHERE lot_id = l.id AND status <> 'CANCELLED'))::int AS good,
+               (SELECT COALESCE(sum(pieces), 0) FROM packing_entries WHERE lot_id = l.id AND status = 'POSTED')::int AS packed,
+               CASE WHEN e.status = 'REVERSED' THEN 'Reversed' ELSE 'Posted' END AS status
+        FROM wastage_entries e JOIN production_lots l ON l.id = e.lot_id
+        WHERE ${range("e.entry_date", filters)}
+        ORDER BY e.entry_date DESC, e.number DESC`,
+  },
+  {
+    key: "vendor-imports",
+    group: "Finishing",
+    title: "Vendor imports",
+    description: "Finished items bought from other vendors in the period, line by line.",
+    permission: "godown.view",
+    dated: true,
+    byLot: false,
+    columns: [
+      { key: "date", label: "Date", type: "date" },
+      { key: "number", label: "No.", type: "text" },
+      { key: "vendor", label: "Vendor", type: "text" },
+      { key: "bill", label: "Bill", type: "text" },
+      { key: "item", label: "Item", type: "text" },
+      { key: "size", label: "Size", type: "text" },
+      { key: "pieces", label: "Pieces", type: "number", total: true },
+      { key: "rate", label: "Rate", type: "money", money: true },
+      { key: "amount", label: "Amount", type: "money", money: true, total: true },
+      { key: "status", label: "Status", type: "text" },
+    ],
+    rows: (filters) =>
+      prisma.$queryRaw<Row[]>`
+        SELECT v.import_date::text AS date, 'IM-' || lpad(v.number::text, 4, '0') AS number, v.vendor,
+               v.bill_no AS bill, a.name AS item, il.size_label AS size, il.quantity AS pieces,
+               il.rate::float8 AS rate, il.amount::float8 AS amount,
+               CASE WHEN v.status = 'REVERSED' THEN 'Reversed' ELSE 'Posted' END AS status
+        FROM vendor_import_lines il JOIN vendor_imports v ON v.id = il.import_id JOIN articles a ON a.id = il.article_id
+        WHERE ${range("v.import_date", filters)}
+        ORDER BY v.import_date DESC, v.number DESC, il.position`,
+  },
+  {
+    key: "closed-loop-checks",
+    group: "Management",
+    title: "Closed-loop checks",
+    description:
+      "Every step of the loop checked against the records behind it: fabric store, cutting, wastage, pieces through " +
+      "stitching and packing, the godown, imports, dispatches, and costs against the pay that caused them. " +
+      "Any mismatch names the lot or document.",
+    permission: "costing.view",
+    dated: false,
+    byLot: false,
+    columns: [
+      { key: "area", label: "Area", type: "text" },
+      { key: "check", label: "Check", type: "text" },
+      { key: "checked", label: "Records", type: "number" },
+      { key: "expected", label: "Should be", type: "text" },
+      { key: "actual", label: "Is", type: "text" },
+      { key: "unit", label: "Unit", type: "text" },
+      { key: "status", label: "Status", type: "text" },
+      { key: "details", label: "Out of step", type: "text" },
+    ],
+    rows: async () =>
+      (await reconcile()).checks.map((check) => ({
+        area: check.area,
+        check: check.check,
+        checked: check.checked,
+        expected: check.expected,
+        actual: check.actual,
+        unit: check.unit,
+        status: check.ok ? "Balanced" : `Mismatch (${check.problems})`,
+        details: check.details || null,
+      })),
   },
 ];
 

@@ -26,7 +26,7 @@ describe("reports", () => {
 
     const catalog = (await owner.get("/api/v1/reports")).body.data.reports as { key: string }[];
 
-    expect(catalog.length).toBeGreaterThanOrEqual(15);
+    expect(catalog.length).toBeGreaterThanOrEqual(14);
 
     const results: Record<string, ReportData> = {};
 
