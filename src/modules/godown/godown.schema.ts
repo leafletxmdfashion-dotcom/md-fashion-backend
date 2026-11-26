@@ -10,6 +10,8 @@ export const MOVEMENT_TYPES = [
   "DISPATCH_REVERSAL",
   "ADJUST_IN",
   "ADJUST_OUT",
+  "IMPORT_IN",
+  "IMPORT_REVERSAL",
 ] as const;
 
 export const MOVEMENT_COLUMNS: ColumnSpecs = {

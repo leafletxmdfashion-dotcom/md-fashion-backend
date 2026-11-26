@@ -184,7 +184,8 @@ export const articleService = {
     tx: Prisma.TransactionClient,
     actor: AuthContext,
     ref: { id: string } | { name: string; code: string | null },
-    defaultFabricId: string,
+    /** Null for an item bought ready-made (vendor import). */
+    defaultFabricId: string | null,
     meta: ClientMeta,
   ): Promise<{ id: string; code: string; name: string }> {
     if ("id" in ref) {
@@ -290,6 +291,7 @@ export const articleService = {
 
       // The godown ledger keeps every row; only the item it counts moves. The stock projection is rebuilt.
       await tx.$executeRaw`UPDATE godown_movements SET article_id = ${target.id}::uuid WHERE article_id IN (${sources})`;
+      await tx.$executeRaw`UPDATE vendor_import_lines SET article_id = ${target.id}::uuid WHERE article_id IN (${sources})`;
       await tx.$executeRaw`
         DELETE FROM godown_stock WHERE article_id IN (${Prisma.join(ids.map((id) => Prisma.sql`${id}::uuid`))})`;
       await tx.$executeRaw`
