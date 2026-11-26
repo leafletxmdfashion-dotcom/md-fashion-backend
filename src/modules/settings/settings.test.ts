@@ -11,8 +11,6 @@ const base = {
   phone: null,
   defaultReorderLevel: 50,
   lotNumberPattern: "L-{year}-{seq}",
-  approveAdjustments: false,
-  approveReversals: true,
 };
 
 async function setup() {
@@ -26,7 +24,7 @@ describe("settings", () => {
   it("are read by everyone, saved only with settings.manage, validated and audited", async () => {
     const { owner, staff } = await setup();
 
-    expect((await staff.get("/api/v1/settings")).body.data.settings).toMatchObject({ approveReversals: false });
+    expect((await staff.get("/api/v1/settings")).body.data.settings).toMatchObject({ lotNumberPattern: "LOT-{seq}" });
     expect((await staff.send("put", "/api/v1/settings", base)).status).toBe(403);
 
     const bad = await owner.send("put", "/api/v1/settings", { ...base, lotNumberPattern: "LOT-{num}" });
@@ -43,7 +41,7 @@ describe("settings", () => {
 
     expect(audit.rows).toHaveLength(1);
     expect(audit.rows[0].metadata.changed).toEqual(
-      expect.arrayContaining(["address", "defaultReorderLevel", "lotNumberPattern", "approveReversals"]),
+      expect.arrayContaining(["address", "defaultReorderLevel", "lotNumberPattern"]),
     );
   });
 

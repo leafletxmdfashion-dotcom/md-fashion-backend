@@ -4,7 +4,6 @@ import { allRows, docNumber, sendCsv } from "../../lib/csv-export";
 import { BATCH_STATUS_LABEL, label, unitShort } from "../../lib/labels";
 import { errors } from "../../lib/errors";
 import { actorOf, can, clientMeta } from "../../lib/request";
-import { heldForApproval } from "../approvals/approvals";
 import { requireAuth } from "../auth/auth.middleware";
 import { requirePermission } from "../permissions/permission.middleware";
 import {
@@ -179,7 +178,6 @@ export function cuttingRoutes(): Router {
   router.post("/:id/reverse", requirePermission("cutting.reverse"), (async (req, res) => {
     const { reason } = reverseSchema.parse(req.body);
 
-    if (await heldForApproval(req, res, { type: "CUTTING_REVERSAL", targetId: idOf(req), payload: { reason } })) return;
 
     const batch = await cuttingService.reverse(actorOf(req), idOf(req), reason, clientMeta(req), showCost(req));
 
