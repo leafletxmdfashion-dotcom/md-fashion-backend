@@ -5,8 +5,17 @@ import { z } from "zod";
 
 import { prisma, Prisma, transaction } from "../../db/prisma";
 import { businessDate, factoryToday } from "../../lib/business-date";
+import { allRows, sendCsv } from "../../lib/csv-export";
 import { errors } from "../../lib/errors";
-import { contains, page } from "../../lib/list-query";
+import {
+  columnFilters,
+  columnQueryFields,
+  contains,
+  orderBy,
+  page,
+  type ColumnQuery,
+  type ColumnSpecs,
+} from "../../lib/list-query";
 import { actorOf, clientMeta } from "../../lib/request";
 import { recordAudit } from "../audit/audit.service";
 import { requireAuth } from "../auth/auth.middleware";
@@ -18,6 +27,12 @@ import type { AuthContext, ClientMeta } from "../sessions/session.types";
 // other direct costs are added by hand with what they are for. Nothing is edited: removing a
 // hand-added cost posts a reversal. Cost per piece = total ÷ packed (finished Good) pieces:
 // provisional while the lot runs, final once it is completed, not available with none packed.
+//
+// Completing a lot fixes its cost: it is allowed once no work that adds cost is still open (no
+// open cutting, nothing with a Jogadi or in rework, no rate pending, something packed). A completed
+// lot takes no more postings (stitching, packing, costs: see assertLotOpenForWork) until reopened.
+
+type Db = Prisma.TransactionClient | typeof prisma;
 
 export const MANUAL_KINDS = ["ACCESSORIES", "PROCESSING", "OTHER_DIRECT"] as const;
 
@@ -31,6 +46,8 @@ export const COST_GROUPS = [
   { key: "PROCESSING", label: "Printing / washing", kinds: ["PROCESSING"] },
   { key: "OTHER_DIRECT", label: "Other direct", kinds: ["OTHER_DIRECT"] },
 ] as const;
+
+type GroupKey = (typeof COST_GROUPS)[number]["key"];
 
 const KIND_LABEL: Record<string, string> = {
   FABRIC_CONSUMED: "Fabric consumed",
@@ -50,14 +67,76 @@ const money = (value: string | number | Prisma.Decimal) => new Prisma.Decimal(va
 /** "44.730000" → "44.73", "3" → "3". */
 const qty = (value: string) => new Prisma.Decimal(value).toDecimalPlaces(3).toString();
 
+const pcs = (count: number) => `${count.toLocaleString("en-IN")} piece${count === 1 ? "" : "s"}`;
+
 const LOT_STATUSES = ["DRAFT", "ACTIVE", "COMPLETED", "CANCELLED"] as const;
 
-export const lotListSchema = z.object({
+/** One SQL column per cost group, summed from a lot's costs (alias c). */
+const GROUP_SUMS = Prisma.raw(
+  COST_GROUPS.map(
+    (group) =>
+      `COALESCE(sum(c.amount) FILTER (WHERE c.kind IN (${group.kinds.map((kind) => `'${kind}'`).join(", ")})), 0) AS g_${group.key.toLowerCase()}`,
+  ).join(",\n           "),
+);
+
+/** Per lot: costs by kind and by group, pieces at each stage, cost per packed piece. */
+const LOT_ROWS = Prisma.sql`
+  SELECT l.id, l.lot_number, l.article_name, l.article_code, l.status, l.source, l.production_date,
+         l.created_at, f.name AS fabric_name,
+         lower(l.lot_number || ' ' || l.article_name || ' ' || l.article_code) AS haystack,
+         COALESCE(c.total, 0) AS total, COALESCE(k.by_kind, '{}'::jsonb) AS by_kind,
+         c.g_fabric, c.g_cutting, c.g_stitching, c.g_packing, c.g_accessories, c.g_processing, c.g_other_direct,
+         (c.g_cutting + c.g_stitching + c.g_packing) AS labour,
+         (c.g_accessories + c.g_processing + c.g_other_direct) AS other,
+         COALESCE(o.cut, 0)::int AS cut,
+         COALESCE(g.good, 0)::int AS good,
+         COALESCE(p.packed, 0)::int AS packed,
+         CASE WHEN COALESCE(p.packed, 0) > 0 THEN round(COALESCE(c.total, 0) / p.packed, 2) END AS per_piece
+  FROM production_lots l
+  LEFT JOIN fabrics f ON f.id = l.fabric_id
+  LEFT JOIN LATERAL (
+    SELECT sum(c.amount) AS total,
+           ${GROUP_SUMS}
+    FROM lot_costs c WHERE c.lot_id = l.id
+  ) c ON true
+  LEFT JOIN LATERAL (
+    SELECT jsonb_object_agg(x.kind, x.amount) AS by_kind
+    FROM (SELECT kind, sum(amount) AS amount FROM lot_costs WHERE lot_id = l.id GROUP BY kind) x
+  ) k ON true
+  LEFT JOIN LATERAL (
+    SELECT sum(m.made) AS cut FROM lot_made_pieces m WHERE m.lot_id = l.id
+  ) o ON true
+  LEFT JOIN LATERAL (
+    SELECT (SELECT COALESCE(sum(good), 0) FROM stitching_receipts WHERE lot_id = l.id AND status = 'POSTED')
+         + (SELECT COALESCE(sum(recovered), 0) FROM rework_items WHERE lot_id = l.id AND status <> 'CANCELLED') AS good
+  ) g ON true
+  LEFT JOIN LATERAL (
+    SELECT sum(pieces) AS packed FROM packing_entries WHERE lot_id = l.id AND status = 'POSTED'
+  ) p ON true`;
+
+/** The list's columns: keys match the frontend table, so the same URL drives list, stats and export. */
+export const COST_COLUMNS: ColumnSpecs = {
+  lot: { type: "text", sql: "t.haystack", sortSql: "lower(t.lot_number)" },
+  status: { type: "enum", sql: "t.status", values: LOT_STATUSES },
+  source: { type: "enum", sql: "t.source", values: ["CUTTING", "WASTAGE"] },
+  date: { type: "date", sql: "t.production_date" },
+  packed: { type: "number", sql: "t.packed" },
+  fabric: { type: "number", sql: "t.g_fabric" },
+  labour: { type: "number", sql: "t.labour" },
+  other: { type: "number", sql: "t.other" },
+  total: { type: "number", sql: "t.total" },
+  perPiece: { type: "number", sql: "t.per_piece" },
+};
+
+const listPage = {
   search: z.string().trim().max(100).optional(),
-  status: z.enum(LOT_STATUSES).optional(),
   page: z.coerce.number().int().min(1).max(100_000).default(1),
   pageSize: z.coerce.number().int().min(1).max(100).default(25),
-});
+};
+
+export const lotListSchema = z.object({ ...listPage, ...columnQueryFields(COST_COLUMNS) });
+
+type LotListQuery = z.infer<typeof lotListSchema> & ColumnQuery;
 
 export const addCostSchema = z.strictObject({
   kind: z.enum(MANUAL_KINDS, { error: "Choose what the cost is." }),
@@ -80,49 +159,34 @@ export const removeSchema = z.strictObject({
   reason: z.string().trim().min(3, "Give a reason (at least 3 characters).").max(300),
 });
 
+const reopenSchema = z.strictObject({
+  reason: z.string().trim().min(3, "Give a reason (at least 3 characters).").max(300),
+});
+
 const idSchema = z.object({ id: z.uuid() });
 
-/** Per-lot totals: cost by kind, pieces at each stage. */
-const LOT_TOTALS = Prisma.sql`
-  SELECT l.id, l.lot_number, l.article_name, l.article_code, l.status, f.name AS fabric_name,
-         COALESCE(c.total, 0)::text AS total,
-         COALESCE(c.by_kind, '{}'::jsonb) AS by_kind,
-         COALESCE(o.cut, 0)::int AS cut,
-         COALESCE(g.good, 0)::int AS good,
-         COALESCE(p.packed, 0)::int AS packed
-  FROM production_lots l
-  JOIN fabrics f ON f.id = l.fabric_id
-  LEFT JOIN LATERAL (
-    SELECT sum(k.amount) AS total, jsonb_object_agg(k.kind, k.amount) AS by_kind
-    FROM (SELECT kind, sum(amount) AS amount FROM lot_costs WHERE lot_id = l.id GROUP BY kind) k
-  ) c ON true
-  LEFT JOIN LATERAL (
-    SELECT sum(o.accepted_quantity) AS cut FROM cutting_outputs o
-    JOIN cutting_batches b ON b.id = o.batch_id AND b.status = 'FINALIZED' WHERE o.lot_id = l.id
-  ) o ON true
-  LEFT JOIN LATERAL (
-    SELECT (SELECT COALESCE(sum(good), 0) FROM stitching_receipts WHERE lot_id = l.id AND status = 'POSTED')
-         + (SELECT COALESCE(sum(recovered), 0) FROM rework_items WHERE lot_id = l.id AND status <> 'CANCELLED') AS good
-  ) g ON true
-  LEFT JOIN LATERAL (
-    SELECT sum(pieces) AS packed FROM packing_entries WHERE lot_id = l.id AND status = 'POSTED'
-  ) p ON true`;
-
-interface TotalsRow {
+interface LotRow {
   id: string;
   lot_number: string;
   article_name: string;
   article_code: string;
   status: string;
-  fabric_name: string;
-  total: string;
+  source: string;
+  production_date: Date;
+  /** Null for a lot made from wastage. */
+  fabric_name: string | null;
+  total: Prisma.Decimal | string;
   by_kind: Record<string, string | number>;
+  g_fabric: Prisma.Decimal;
+  labour: Prisma.Decimal;
+  other: Prisma.Decimal;
   cut: number;
   good: number;
   packed: number;
+  per_piece: Prisma.Decimal | null;
 }
 
-function summary(row: TotalsRow) {
+function summary(row: LotRow) {
   const total = new Prisma.Decimal(row.total);
   const groups = COST_GROUPS.map((group) => ({
     key: group.key,
@@ -135,9 +199,13 @@ function summary(row: TotalsRow) {
     lotNumber: row.lot_number,
     article: { code: row.article_code, name: row.article_name },
     fabricName: row.fabric_name,
+    source: row.source as "CUTTING" | "WASTAGE",
+    productionDate: row.production_date.toISOString().slice(0, 10),
     status: row.status,
     total: money(total),
     groups,
+    /** Fabric, labour (cutting + stitching + packing) and other (added by hand), for the list. */
+    split: { fabric: money(row.g_fabric), labour: money(row.labour), other: money(row.other) },
     pieces: { cut: row.cut, good: row.good, packed: row.packed },
     /** Null with nothing packed yet: never 0 and never a division by zero. */
     perPiece: row.packed > 0 ? total.dividedBy(row.packed).toFixed(2) : null,
@@ -147,12 +215,151 @@ function summary(row: TotalsRow) {
 }
 
 async function lotSummary(id: string) {
-  const [row] = await prisma.$queryRaw<TotalsRow[]>`${LOT_TOTALS} WHERE l.id = ${id}::uuid`;
+  const [row] = await prisma.$queryRaw<LotRow[]>`SELECT * FROM (${LOT_ROWS}) t WHERE t.id = ${id}::uuid`;
 
   if (!row) throw errors.notFound("Lot");
 
   return summary(row);
 }
+
+// ── Lists, stats and charts over the same filters ──────────────────────────
+
+/** Conditions for the list, its stats and its export. Without a status filter, cancelled lots are left out. */
+function lotFilter(query: LotListQuery, options: { withStatus: boolean } = { withStatus: true }) {
+  const filters = options.withStatus ? query : { ...query, status: undefined };
+  const clauses = columnFilters(COST_COLUMNS, filters);
+
+  if (options.withStatus && !(Array.isArray(query.status) && query.status.length > 0)) {
+    clauses.push(Prisma.sql`t.status <> 'CANCELLED'`);
+  }
+
+  if (query.search) clauses.push(Prisma.sql`t.haystack LIKE ${contains(query.search)}`);
+
+  return clauses.length ? Prisma.sql`WHERE ${Prisma.join(clauses, " AND ")}` : Prisma.empty;
+}
+
+async function list(query: LotListQuery) {
+  const filter = lotFilter(query);
+  const order = orderBy(COST_COLUMNS, query, "(t.status = 'COMPLETED'), t.created_at DESC", "t.id");
+  const [rows, [count]] = await Promise.all([
+    prisma.$queryRaw<LotRow[]>`SELECT * FROM (${LOT_ROWS}) t ${filter} ${order} ${page(query)}`,
+    prisma.$queryRaw<{ total: number; cost: string }[]>`
+      SELECT count(*)::int AS total, COALESCE(sum(t.total), 0)::text AS cost FROM (${LOT_ROWS}) t ${filter}`,
+  ]);
+
+  return { lots: rows.map(summary), total: count!.total, totalCost: money(count!.cost) };
+}
+
+/** First day of the month, `back` months before this one, as YYYY-MM-DD. */
+function monthStart(today: string, back: number): string {
+  const [year, month] = today.split("-").map(Number) as [number, number];
+  const date = new Date(Date.UTC(year, month - 1 - back, 1));
+
+  return date.toISOString().slice(0, 10);
+}
+
+/**
+ * Stats and charts for the lots matching the list's filters: totals, cost by group, lots by status
+ * (for the tabs, ignoring the status filter) and cost posted per month over the last 12 months.
+ */
+async function overview(query: LotListQuery) {
+  const filter = lotFilter(query);
+  const today = factoryToday();
+  const from = monthStart(today, 11);
+  const [[totals], statuses, months] = await Promise.all([
+    prisma.$queryRaw<
+      {
+        lots: number;
+        completed: number;
+        unpacked: number;
+        cost: string;
+        cut: number;
+        good: number;
+        packed: number;
+        costed: string;
+        fabric: string;
+        cutting: string;
+        stitching: string;
+        packing: string;
+        accessories: string;
+        processing: string;
+        other_direct: string;
+      }[]
+    >`
+      SELECT count(*)::int AS lots,
+             count(*) FILTER (WHERE t.status = 'COMPLETED')::int AS completed,
+             count(*) FILTER (WHERE t.packed = 0)::int AS unpacked,
+             COALESCE(sum(t.total), 0)::text AS cost,
+             COALESCE(sum(t.cut), 0)::int AS cut, COALESCE(sum(t.good), 0)::int AS good,
+             COALESCE(sum(t.packed), 0)::int AS packed,
+             COALESCE(sum(t.total) FILTER (WHERE t.packed > 0), 0)::text AS costed,
+             COALESCE(sum(t.g_fabric), 0)::text AS fabric, COALESCE(sum(t.g_cutting), 0)::text AS cutting,
+             COALESCE(sum(t.g_stitching), 0)::text AS stitching, COALESCE(sum(t.g_packing), 0)::text AS packing,
+             COALESCE(sum(t.g_accessories), 0)::text AS accessories,
+             COALESCE(sum(t.g_processing), 0)::text AS processing,
+             COALESCE(sum(t.g_other_direct), 0)::text AS other_direct
+      FROM (${LOT_ROWS}) t ${filter}`,
+    prisma.$queryRaw<{ status: string; lots: number }[]>`
+      SELECT t.status, count(*)::int AS lots FROM (${LOT_ROWS}) t ${lotFilter(query, { withStatus: false })}
+      GROUP BY t.status`,
+    prisma.$queryRaw<({ month: string } & Record<string, string>)[]>`
+      SELECT to_char(date_trunc('month', c.entry_date), 'YYYY-MM') AS month,
+             ${Prisma.raw(
+               COST_GROUPS.map(
+                 (group) =>
+                   `COALESCE(sum(c.amount) FILTER (WHERE c.kind IN (${group.kinds.map((kind) => `'${kind}'`).join(", ")})), 0)::text AS ${group.key.toLowerCase()}`,
+               ).join(", "),
+             )}
+      FROM lot_costs c
+      WHERE c.entry_date >= ${from}::date AND c.lot_id IN (SELECT t.id FROM (${LOT_ROWS}) t ${filter})
+      GROUP BY 1 ORDER BY 1`,
+  ]);
+  const t = totals!;
+  const groupAmount: Record<GroupKey, string> = {
+    FABRIC: t.fabric,
+    CUTTING: t.cutting,
+    STITCHING: t.stitching,
+    PACKING: t.packing,
+    ACCESSORIES: t.accessories,
+    PROCESSING: t.processing,
+    OTHER_DIRECT: t.other_direct,
+  };
+  const byMonth = new Map(months.map((row) => [row.month, row]));
+  const trend = Array.from({ length: 12 }, (_, index) => {
+    const month = monthStart(today, 11 - index).slice(0, 7);
+    const row = byMonth.get(month);
+    const groups = Object.fromEntries(
+      COST_GROUPS.map((group) => [group.key, money(row?.[group.key.toLowerCase()] ?? 0)]),
+    ) as Record<GroupKey, string>;
+
+    return {
+      month,
+      groups,
+      total: money(Object.values(groups).reduce((sum, amount) => sum.plus(amount), new Prisma.Decimal(0))),
+    };
+  });
+
+  return {
+    lots: t.lots,
+    completed: t.completed,
+    /** Lots whose figures can still move (not completed). */
+    provisional: t.lots - t.completed,
+    /** Lots with nothing packed yet: no cost per piece. */
+    unpacked: t.unpacked,
+    totalCost: money(t.cost),
+    pieces: { cut: t.cut, good: t.good, packed: t.packed },
+    /** Cost of the lots that have packed pieces ÷ those pieces; null with none packed. */
+    avgPerPiece: t.packed > 0 ? new Prisma.Decimal(t.costed).dividedBy(t.packed).toFixed(2) : null,
+    groups: COST_GROUPS.map((group) => ({ key: group.key, label: group.label, amount: money(groupAmount[group.key]) })),
+    /** Lots per status with every other filter applied: the counts on the status tabs. */
+    statuses: Object.fromEntries(
+      LOT_STATUSES.map((status) => [status, statuses.find((row) => row.status === status)?.lots ?? 0]),
+    ) as Record<(typeof LOT_STATUSES)[number], number>,
+    trend,
+  };
+}
+
+// ── One lot ────────────────────────────────────────────────────────────────
 
 interface LineRow {
   id: string;
@@ -221,6 +428,7 @@ async function lines(lotId: string) {
     return {
       id: row.id,
       kind: row.kind,
+      group: COST_GROUPS.find((group) => (group.kinds as readonly string[]).includes(row.kind))?.key ?? null,
       label: KIND_LABEL[row.kind] ?? row.kind,
       date: row.entry_date,
       /** What it is: the typed note, or the document it came from with quantity × rate. */
@@ -239,14 +447,106 @@ async function lines(lotId: string) {
   });
 }
 
+/**
+ * Whether a lot can be completed: blockers stop it (work that can still add cost), warnings do not
+ * (pieces left over that will not count). Used by the cost sheet and by every way of completing.
+ */
+export async function completionOf(db: Db, lotId: string) {
+  const [state] = await db.$queryRaw<
+    {
+      lot_number: string;
+      status: string;
+      open_cuttings: number;
+      unissued: number;
+      wip: number;
+      rework: number;
+      stitch_rates: number;
+      pack_rates: number;
+      good: number;
+      packed: number;
+    }[]
+  >`
+    SELECT l.lot_number, l.status,
+      (SELECT count(*) FROM cutting_batches WHERE lot_id = l.id AND status IN ('DRAFT', 'ISSUED'))::int AS open_cuttings,
+      COALESCE((SELECT sum(unissued) FROM lot_made_pieces WHERE lot_id = l.id), 0)::int AS unissued,
+      COALESCE((SELECT sum(sl.quantity - sl.received) FROM stitching_issue_lines sl
+                JOIN stitching_issues si ON si.id = sl.issue_id AND si.status = 'POSTED' WHERE si.lot_id = l.id), 0)::int AS wip,
+      COALESCE((SELECT sum(quantity - recovered - failed) FROM rework_items
+                WHERE lot_id = l.id AND status NOT IN ('COMPLETED', 'FAILED', 'CANCELLED')), 0)::int AS rework,
+      (SELECT count(*) FROM stitching_issues WHERE lot_id = l.id AND status = 'POSTED' AND rate IS NULL)::int AS stitch_rates,
+      (SELECT count(*) FROM packing_entries WHERE lot_id = l.id AND status = 'POSTED' AND rate IS NULL)::int AS pack_rates,
+      ((SELECT COALESCE(sum(good), 0) FROM stitching_receipts WHERE lot_id = l.id AND status = 'POSTED')
+        + (SELECT COALESCE(sum(recovered), 0) FROM rework_items WHERE lot_id = l.id AND status <> 'CANCELLED'))::int AS good,
+      COALESCE((SELECT sum(pieces) FROM packing_entries WHERE lot_id = l.id AND status = 'POSTED'), 0)::int AS packed
+    FROM production_lots l WHERE l.id = ${lotId}::uuid`;
+
+  if (!state) throw errors.notFound("Lot");
+
+  const blockers: string[] = [];
+  const warnings: string[] = [];
+
+  if (state.status === "COMPLETED") blockers.push(`${state.lot_number} is already completed.`);
+  else if (state.status === "CANCELLED") blockers.push(`${state.lot_number} is cancelled.`);
+  else if (state.status === "DRAFT") blockers.push(`${state.lot_number} has not been cut yet.`);
+
+  if (state.open_cuttings > 0) blockers.push("A cutting is still open: finalize or delete it.");
+
+  if (state.wip > 0) blockers.push(`${pcs(state.wip)} still with Jogadi: receive them first.`);
+
+  if (state.rework > 0) blockers.push(`${pcs(state.rework)} still in rework: fix or fail them first.`);
+
+  if (state.stitch_rates + state.pack_rates > 0) {
+    blockers.push(
+      `${state.stitch_rates + state.pack_rates} ${state.stitch_rates + state.pack_rates === 1 ? "rate is" : "rates are"} still pending (stitching or packing): set them so the pay is in the cost.`,
+    );
+  }
+
+  if (state.packed === 0) blockers.push("Nothing is packed yet, so there is no cost per piece.");
+
+  if (state.unissued > 0) warnings.push(`${pcs(state.unissued)} cut but never given to stitching will not count.`);
+
+  if (state.good > state.packed) {
+    warnings.push(`${pcs(state.good - state.packed)} Good but not packed will not count in the cost per piece.`);
+  }
+
+  return { canComplete: blockers.length === 0, blockers, warnings };
+}
+
+/** Refuses work on a completed lot: its cost is final until it is reopened. */
+export function assertLotOpenForWork(lot: { lot_number: string; status: string }): void {
+  if (lot.status === "COMPLETED") {
+    throw errors.conflict(
+      `${lot.lot_number} is completed, so its pieces and cost are final. Reopen it on the Costing page first.`,
+    );
+  }
+}
+
+async function lockCostLot(tx: Prisma.TransactionClient, lotId: string) {
+  const [lot] = await tx.$queryRaw<{ status: string; lot_number: string }[]>`
+    SELECT status, lot_number FROM production_lots WHERE id = ${lotId}::uuid FOR UPDATE`;
+
+  if (!lot) throw errors.notFound("Lot");
+
+  return lot;
+}
+
+async function sheet(lotId: string) {
+  const [lot, costLines, completion] = await Promise.all([
+    lotSummary(lotId),
+    lines(lotId),
+    completionOf(prisma, lotId),
+  ]);
+
+  return { lot, lines: costLines, completion };
+}
+
 async function addCost(actor: AuthContext, lotId: string, input: z.infer<typeof addCostSchema>, meta: ClientMeta) {
   await transaction(async (tx) => {
-    const [lot] = await tx.$queryRaw<{ status: string; lot_number: string }[]>`
-      SELECT status, lot_number FROM production_lots WHERE id = ${lotId}::uuid FOR UPDATE`;
-
-    if (!lot) throw errors.notFound("Lot");
+    const lot = await lockCostLot(tx, lotId);
 
     if (lot.status === "CANCELLED") throw errors.conflict(`${lot.lot_number} is cancelled.`);
+
+    assertLotOpenForWork(lot);
 
     const cost = await tx.lotCost.create({
       data: {
@@ -273,12 +573,18 @@ async function addCost(actor: AuthContext, lotId: string, input: z.infer<typeof 
     });
   });
 
-  return lotSummary(lotId);
+  return sheet(lotId);
 }
 
 /** Removes a hand-added cost with an opposite row; costs posted by documents follow their documents. */
 async function removeCost(actor: AuthContext, id: string, reason: string, meta: ClientMeta) {
   const lotId = await transaction(async (tx) => {
+    const found = await tx.lotCost.findUnique({ where: { id }, select: { lotId: true } });
+
+    if (!found) throw errors.notFound("Cost");
+
+    assertLotOpenForWork(await lockCostLot(tx, found.lotId));
+
     const [cost] = await tx.$queryRaw<
       {
         lot_id: string;
@@ -293,9 +599,7 @@ async function removeCost(actor: AuthContext, id: string, reason: string, meta: 
              reversal_of
       FROM lot_costs WHERE id = ${id}::uuid FOR UPDATE`;
 
-    if (!cost) throw errors.notFound("Cost");
-
-    if (!(MANUAL_KINDS as readonly string[]).includes(cost.kind) || cost.reversal_of) {
+    if (!(MANUAL_KINDS as readonly string[]).includes(cost!.kind) || cost!.reversal_of) {
       throw errors.conflict("Only costs added by hand can be removed here; the rest follow their documents.");
     }
 
@@ -305,13 +609,13 @@ async function removeCost(actor: AuthContext, id: string, reason: string, meta: 
 
     await tx.lotCost.create({
       data: {
-        lotId: cost.lot_id,
-        sourceId: cost.source_id,
-        kind: cost.kind,
+        lotId: cost!.lot_id,
+        sourceId: cost!.source_id,
+        kind: cost!.kind,
         entryDate: new Date(factoryToday()),
-        quantity: new Prisma.Decimal(cost.quantity).negated(),
-        rate: cost.rate,
-        amount: new Prisma.Decimal(cost.amount).negated(),
+        quantity: new Prisma.Decimal(cost!.quantity).negated(),
+        rate: cost!.rate,
+        amount: new Prisma.Decimal(cost!.amount).negated(),
         reversalOfId: id,
         note: `Removed: ${reason}`.slice(0, 300),
         createdById: actor.user.id,
@@ -322,16 +626,78 @@ async function removeCost(actor: AuthContext, id: string, reason: string, meta: 
       actorUserId: actor.user.id,
       sessionId: actor.sessionId,
       meta,
-      metadata: { lotId: cost.lot_id, costId: id, kind: cost.kind, amount: money(cost.amount), reason },
+      metadata: { lotId: cost!.lot_id, costId: id, kind: cost!.kind, amount: money(cost!.amount), reason },
     });
 
-    return cost.lot_id;
+    return cost!.lot_id;
   });
 
-  return lotSummary(lotId);
+  return sheet(lotId);
 }
 
+/** Completes a lot: its cost per piece becomes final, and it takes no more work until reopened. */
+async function complete(actor: AuthContext, lotId: string, meta: ClientMeta) {
+  await transaction(async (tx) => {
+    await lockCostLot(tx, lotId);
+
+    const check = await completionOf(tx, lotId);
+
+    if (!check.canComplete) throw errors.conflict(check.blockers.join(" "));
+
+    await tx.productionLot.update({ where: { id: lotId }, data: { status: "COMPLETED" } });
+
+    const lot = await lotSummaryTx(tx, lotId);
+
+    await recordAudit(tx, {
+      type: "LOT_COMPLETED",
+      actorUserId: actor.user.id,
+      sessionId: actor.sessionId,
+      meta,
+      metadata: { lotId, total: lot.total, packed: lot.packed, perPiece: lot.perPiece },
+    });
+  });
+
+  return sheet(lotId);
+}
+
+async function lotSummaryTx(tx: Prisma.TransactionClient, lotId: string) {
+  const [row] = await tx.$queryRaw<{ total: string; packed: number }[]>`
+    SELECT COALESCE((SELECT sum(amount) FROM lot_costs WHERE lot_id = ${lotId}::uuid), 0)::text AS total,
+           COALESCE((SELECT sum(pieces) FROM packing_entries WHERE lot_id = ${lotId}::uuid AND status = 'POSTED'), 0)::int AS packed`;
+
+  return {
+    total: money(row!.total),
+    packed: row!.packed,
+    perPiece: row!.packed > 0 ? new Prisma.Decimal(row!.total).dividedBy(row!.packed).toFixed(2) : null,
+  };
+}
+
+/** Reopens a completed lot so work and costs can post again; its cost per piece is provisional again. */
+async function reopen(actor: AuthContext, lotId: string, reason: string, meta: ClientMeta) {
+  await transaction(async (tx) => {
+    const lot = await lockCostLot(tx, lotId);
+
+    if (lot.status !== "COMPLETED") throw errors.conflict(`${lot.lot_number} is not completed.`);
+
+    await tx.productionLot.update({ where: { id: lotId }, data: { status: "ACTIVE" } });
+    await recordAudit(tx, {
+      type: "LOT_REOPENED",
+      actorUserId: actor.user.id,
+      sessionId: actor.sessionId,
+      meta,
+      metadata: { lotId, reason },
+    });
+  });
+
+  return sheet(lotId);
+}
+
+export const costingService = { list, overview, sheet, addCost, removeCost, complete, reopen };
+
 const idOf = (req: Request) => idSchema.parse(req.params).id;
+
+// SAFETY: column params are validated by the schema; their keys are dynamic.
+const listQuery = (req: Request) => lotListSchema.parse(req.query) as LotListQuery;
 
 export function costingRoutes(): Router {
   const router = Router();
@@ -341,54 +707,70 @@ export function costingRoutes(): Router {
   // The whole module is money.
   const view = requirePermission("costing.view");
   const manage = requirePermission("costing.manage");
+  // Completing or reopening a lot is a production decision, as on the lot itself.
+  const production = requirePermission("production.manage");
 
   router.get("/lots", view, (async (req, res) => {
-    const query = lotListSchema.parse(req.query);
-    const clauses: Prisma.Sql[] = [
-      query.status ? Prisma.sql`l.status = ${query.status}` : Prisma.sql`l.status <> 'CANCELLED'`,
-    ];
+    res.json({ success: true, data: await list(listQuery(req)) });
+  }) satisfies RequestHandler);
 
-    if (query.search) {
-      const pattern = contains(query.search);
+  router.get("/overview", view, (async (req, res) => {
+    res.json({ success: true, data: await overview(listQuery(req)) });
+  }) satisfies RequestHandler);
 
-      clauses.push(Prisma.sql`(lower(l.lot_number) LIKE ${pattern} OR lower(l.article_name) LIKE ${pattern}
-        OR lower(l.article_code) LIKE ${pattern})`);
-    }
+  router.get("/lots/export", view, (async (req, res) => {
+    const { lots } = await list(allRows(listQuery(req)));
+    type Lot = (typeof lots)[number];
+    const group = (key: string) => (lot: Lot) => lot.groups.find((item) => item.key === key)?.amount ?? "0.00";
 
-    const filter = Prisma.sql`WHERE ${Prisma.join(clauses, " AND ")}`;
-    const [rows, [count]] = await Promise.all([
-      prisma.$queryRaw<TotalsRow[]>`${LOT_TOTALS} ${filter}
-        ORDER BY (l.status = 'COMPLETED'), l.created_at DESC ${page(query)}`,
-      prisma.$queryRaw<{ total: number; cost: string }[]>`
-        SELECT count(*)::int AS total,
-               COALESCE(sum((SELECT sum(amount) FROM lot_costs c WHERE c.lot_id = l.id)), 0)::text AS cost
-        FROM production_lots l ${filter}`,
-    ]);
-
-    res.json({
-      success: true,
-      data: { lots: rows.map(summary), total: count!.total, totalCost: money(count!.cost) },
-    });
+    sendCsv(
+      req,
+      res,
+      "lot-costing",
+      [
+        { header: "Lot", value: (lot: Lot) => lot.lotNumber },
+        { header: "Item / design", value: (lot: Lot) => lot.article.name },
+        { header: "Item code", value: (lot: Lot) => lot.article.code },
+        { header: "Made from", value: (lot: Lot) => (lot.source === "WASTAGE" ? "Wastage" : (lot.fabricName ?? "")) },
+        { header: "Date", value: (lot: Lot) => lot.productionDate },
+        { header: "Status", value: (lot: Lot) => lot.status },
+        { header: "Cut", value: (lot: Lot) => lot.pieces.cut },
+        { header: "Good", value: (lot: Lot) => lot.pieces.good },
+        { header: "Packed", value: (lot: Lot) => lot.pieces.packed },
+        ...COST_GROUPS.map((item) => ({ header: item.label, value: group(item.key) })),
+        { header: "Total cost", value: (lot: Lot) => lot.total },
+        { header: "Cost per piece", value: (lot: Lot) => lot.perPiece },
+        { header: "Final", value: (lot: Lot) => lot.final },
+      ],
+      lots,
+      (lot) => lot.id,
+    );
   }) satisfies RequestHandler);
 
   router.get("/lots/:id", view, (async (req, res) => {
-    const id = idOf(req);
-
-    res.json({ success: true, data: { lot: await lotSummary(id), lines: await lines(id) } });
+    res.json({ success: true, data: await sheet(idOf(req)) });
   }) satisfies RequestHandler);
 
   router.post("/lots/:id/costs", view, manage, (async (req, res) => {
-    const id = idOf(req);
-    const lot = await addCost(actorOf(req), id, addCostSchema.parse(req.body), clientMeta(req));
+    const data = await addCost(actorOf(req), idOf(req), addCostSchema.parse(req.body), clientMeta(req));
 
-    res.status(201).json({ success: true, data: { lot, lines: await lines(id) } });
+    res.status(201).json({ success: true, data });
+  }) satisfies RequestHandler);
+
+  router.post("/lots/:id/complete", view, production, (async (req, res) => {
+    res.json({ success: true, data: await complete(actorOf(req), idOf(req), clientMeta(req)) });
+  }) satisfies RequestHandler);
+
+  router.post("/lots/:id/reopen", view, production, (async (req, res) => {
+    const { reason } = reopenSchema.parse(req.body);
+
+    res.json({ success: true, data: await reopen(actorOf(req), idOf(req), reason, clientMeta(req)) });
   }) satisfies RequestHandler);
 
   router.post("/costs/:id/remove", view, manage, (async (req, res) => {
     const { reason } = removeSchema.parse(req.body);
-    const lot = await removeCost(actorOf(req), idOf(req), reason, clientMeta(req));
 
-    res.json({ success: true, data: { lot, lines: await lines(lot.id) } });
+    res.json({ success: true, data: await removeCost(actorOf(req), idOf(req), reason, clientMeta(req)) });
   }) satisfies RequestHandler);
 
   return router;
