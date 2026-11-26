@@ -20,6 +20,7 @@ import { paymentsRoutes } from "../modules/payments/payments.routes";
 import { roleRoutes } from "../modules/permissions/permission.routes";
 import { settingsRoutes } from "../modules/settings/settings";
 import { costingRoutes } from "../modules/costing/costing";
+import { seasonRoutes } from "../modules/seasons/seasons";
 import { reportRoutes } from "../modules/reports/reports";
 import { stitchingRoutes } from "../modules/stitching/stitching.routes";
 import { userRoutes } from "../modules/users/user.routes";
@@ -60,6 +61,7 @@ export function apiRouter(limiters: RateLimiters): Router {
   router.use("/payments", paymentsRoutes());
   router.use("/settings", settingsRoutes());
   router.use("/costing", costingRoutes());
+  router.use("/seasons", seasonRoutes());
   router.use("/reports", reportRoutes());
 
   return router;

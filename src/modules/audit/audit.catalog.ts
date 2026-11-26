@@ -15,6 +15,7 @@ export const AUDIT_CATEGORIES = [
   "Teams & karigars",
   "Payments",
   "Costing",
+  "Seasons",
   "Approvals & settings",
 ] as const;
 
@@ -107,6 +108,9 @@ export const AUDIT_EVENTS = {
   LOT_COST_ADDED: e("Cost added to a lot", "Costing", "notice"),
   LOT_COMPLETED: e("Lot completed: costs final", "Costing", "notice"),
   LOT_REOPENED: e("Completed lot reopened", "Costing", "warning"),
+  SEASON_STARTED: e("Season started", "Seasons", "notice"),
+  SEASON_UPDATED: e("Season edited", "Seasons"),
+  SEASON_ENDED: e("Season ended: its dates are locked", "Seasons", "warning"),
   LOT_COST_REMOVED: e("Cost removed from a lot", "Costing", "warning"),
   APPROVAL_REQUESTED: e("Correction sent for approval", "Approvals & settings", "notice"),
   APPROVAL_APPROVED: e("Correction approved", "Approvals & settings", "warning"),

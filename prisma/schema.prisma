@@ -122,6 +122,8 @@ model User {
   overridesGranted     UserPermissionOverride[] @relation("OverrideCreatedBy")
   wastageCreated       WastageEntry[]           @relation("WastageCreatedBy")
   wastageReversed      WastageEntry[]           @relation("WastageReversedBy")
+  seasonsStarted       Season[]                 @relation("SeasonStartedBy")
+  seasonsClosed        Season[]                 @relation("SeasonClosedBy")
   importsCreated       VendorImport[]           @relation("ImportCreatedBy")
   importsReversed      VendorImport[]           @relation("ImportReversedBy")
 
@@ -1138,3 +1140,29 @@ model VendorImportLine {
   @@map("vendor_import_lines")
 }
 
+/// A season (Summer 2082…): a date range the admin starts and ends by hand. OPEN | CLOSED (CHECK).
+/// No two overlap (exclusion constraint) and only one is open (partial unique index). Once any season
+/// exists, a trigger on every dated table refuses rows dated in a closed season, a gap, or before
+/// the open season (see migration 20261126000000_seasons).
+model Season {
+  id          String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  number      Int       @unique @default(autoincrement())
+  name        String
+  /// SUMMER | WINTER | OTHER (CHECK constraint)
+  kind        String
+  /// Nepali (BS) year, e.g. 2082.
+  year        Int
+  startDate   DateTime  @map("start_date") @db.Date
+  plannedEnd  DateTime  @map("planned_end") @db.Date
+  endDate     DateTime? @map("end_date") @db.Date
+  status      String    @default("OPEN")
+  notes       String?
+  startedById String    @map("started_by") @db.Uuid
+  startedAt   DateTime  @default(now()) @map("started_at") @db.Timestamptz(6)
+  closedById  String?   @map("closed_by") @db.Uuid
+  closedAt    DateTime? @map("closed_at") @db.Timestamptz(6)
+  startedBy   User      @relation("SeasonStartedBy", fields: [startedById], references: [id], onDelete: NoAction, onUpdate: NoAction)
+  closedBy    User?     @relation("SeasonClosedBy", fields: [closedById], references: [id], onDelete: NoAction, onUpdate: NoAction)
+
+  @@map("seasons")
+}

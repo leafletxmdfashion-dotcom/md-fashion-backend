@@ -119,6 +119,17 @@ export const PERMISSION_GROUPS = [
     ],
   },
   {
+    module: "Seasons",
+    permissions: [
+      { key: "seasons.view", label: "View seasons", description: "The seasons and what each one covers." },
+      {
+        key: "seasons.manage",
+        label: "Start & end seasons",
+        description: "Start a season, change its name or planned end, and end it (its dates are then locked).",
+      },
+    ],
+  },
+  {
     module: "Users & roles",
     permissions: [
       { key: "users.view", label: "View users", description: "Who has an account and their role." },

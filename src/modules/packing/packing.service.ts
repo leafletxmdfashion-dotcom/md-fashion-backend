@@ -4,6 +4,7 @@ import { AppError, ErrorCode, errors } from "../../lib/errors";
 import { columnFilters, contains, orderBy, page, where } from "../../lib/list-query";
 import { recordAudit } from "../audit/audit.service";
 import { assertLotOpenForWork } from "../costing/costing";
+import { postableDate } from "../seasons/seasons";
 import type { AuthContext, ClientMeta } from "../sessions/session.types";
 import { postRateDifference, rateHistory } from "../stitching/rate-change";
 import type { SetRateInput } from "../stitching/stitching.schema";
@@ -663,13 +664,15 @@ export const packingService = {
         if (!split.ok) throw errors.conflict(split.message);
 
         const description = `Packing ${packingNumber(entry.number)} · ${lot.lot_number} · ${pcs(entry.pieces)} · ${entry.who}`;
+        // On the packing date, or today when that date is in a closed season.
+        const payDate = await postableDate(tx, entry.pack_date);
 
         await tx.karigarLedgerEntry.createMany({
           data: [...split.amounts]
             .filter(([, amount]) => amount > 0n)
             .map(([karigarId, amount]) => ({
               karigarId,
-              entryDate: entry.pack_date,
+              entryDate: payDate,
               type: "EARNING",
               payMode: "PER_PIECE",
               quantity: entry.pieces,
@@ -688,7 +691,7 @@ export const packingService = {
               lotId: lot.id,
               sourceId: id,
               kind: "PACKING_LABOUR",
-              entryDate: entry.pack_date,
+              entryDate: payDate,
               quantity: entry.pieces,
               rate,
               amount: paisaText(earning),

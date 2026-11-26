@@ -4,6 +4,7 @@ import { AppError, ErrorCode, errors } from "../../lib/errors";
 import { columnFilters, contains, orderBy, page, where } from "../../lib/list-query";
 import { recordAudit } from "../audit/audit.service";
 import { assertLotOpenForWork } from "../costing/costing";
+import { postableDate } from "../seasons/seasons";
 import { packingBalance } from "../packing/packing.service";
 import type { AuthContext, ClientMeta } from "../sessions/session.types";
 import {
@@ -868,7 +869,8 @@ export const stitchingService = {
             sourceType: source.type,
             sourceId: source.id,
             lotId: issue.lot_id,
-            date: source.date,
+            // On the work's date, or today when that date is in a closed season.
+            date: await postableDate(tx, source.date),
             pieces: source.pieces,
             rate,
             amounts: split.amounts,
