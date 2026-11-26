@@ -150,6 +150,47 @@ describe("cutting master season pay", () => {
     expect((await ledger()).at(-1)).toEqual({ type: "EARNING", amount: "462.00" });
   });
 
+  it("sums the season up: its figures and every lot worked in it; money only for those who may see it", async () => {
+    const { owner, id, articleId, teeArticleId, rate } = await season();
+
+    await rate(articleId, 2);
+    await rate(teeArticleId, 3);
+
+    const live = (await owner.get(`/api/v1/seasons/${id}/summary`)).body.data;
+
+    expect(live.figures).toMatchObject({ cut: 168, stitched: 81, openLots: 2, cuttingPay: 0 });
+    expect(live.figures.cost).toBeGreaterThan(0);
+    expect(
+      live.lots.map((lot: { lotNumber: string; cut: number; stitched: number; carriedIn: boolean }) => [
+        lot.lotNumber,
+        lot.cut,
+        lot.stitched,
+        lot.carriedIn,
+      ]),
+    ).toEqual([
+      ["LOT-1", 84, 81, false],
+      ["LOT-2", 84, 0, false],
+    ]);
+
+    await post(owner, `/api/v1/seasons/${id}/end`, { payAtCut: true }, 200);
+
+    // Ended: the saved figures; both lots are still open, so they carry on into the next season.
+    const ended = (await owner.get(`/api/v1/seasons/${id}/summary`)).body.data;
+
+    expect(ended.figures).toMatchObject({ cut: 168, cuttingPay: 420 });
+    expect(ended.season.figures).toEqual(ended.figures);
+    expect(ended.lots.every((lot: { carriesOn: boolean }) => lot.carriesOn)).toBe(true);
+
+    // A store keeper sees the work but not the money.
+    await createUser({ email: "store@garment.test", role: "STORE_KEEPER" });
+    const store = await loggedInClient("store@garment.test");
+    const seen = (await store.get(`/api/v1/seasons/${id}/summary`)).body.data;
+
+    expect(seen.figures).toMatchObject({ cut: 168, cost: null, cuttingPay: null, payable: null });
+    expect((await store.get("/api/v1/seasons")).body.data.seasons[0].figures.cost).toBeNull();
+    expect((await store.get(`/api/v1/seasons/${id}/close-check`)).body.data.cuttingPay[0].earned).toBeNull();
+  });
+
   it("refuses bad rates and people who may not see pay", async () => {
     const { owner, id, masterId, articleId, rate } = await season();
 

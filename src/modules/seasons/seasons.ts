@@ -4,7 +4,7 @@ import { z } from "zod";
 import { prisma, Prisma, transaction } from "../../db/prisma";
 import { businessDate, factoryToday } from "../../lib/business-date";
 import { AppError, ErrorCode, errors } from "../../lib/errors";
-import { actorOf, clientMeta } from "../../lib/request";
+import { actorOf, can, clientMeta } from "../../lib/request";
 import { recordAudit } from "../audit/audit.service";
 import { requireAuth } from "../auth/auth.middleware";
 import { requirePermission } from "../permissions/permission.middleware";
@@ -73,11 +73,13 @@ interface SeasonRow {
   started_at: Date;
   closed_by: string | null;
   closed_at: Date | null;
+  closing: Figures | null;
 }
 
 const SEASON_SELECT = Prisma.sql`
   SELECT s.id, s.number, s.name, s.start_date, s.end_date, s.status, s.notes,
-         su.name AS started_by, s.started_at, cu.name AS closed_by, s.closed_at
+         su.name AS started_by, s.started_at, cu.name AS closed_by, s.closed_at,
+         s.closing
   FROM seasons s
   JOIN users su ON su.id = s.started_by
   LEFT JOIN users cu ON cu.id = s.closed_by`;
@@ -101,6 +103,8 @@ function dto(row: SeasonRow) {
     startedAt: row.started_at,
     closedBy: row.closed_by,
     closedAt: row.closed_at,
+    /** What it closed with (saved when it ended); null while open. */
+    figures: row.closing,
   };
 }
 
@@ -368,17 +372,101 @@ async function figures(db: Tx | typeof prisma, from: string, to: string) {
   };
 }
 
+type Figures = Awaited<ReturnType<typeof figures>>;
+
+/** Which money a user may see: costs (costing.view) and what people are paid or owed (payments.view). */
+interface MoneyShown {
+  cost: boolean;
+  pay: boolean;
+}
+
+const moneyShown = (req: Request): MoneyShown => ({ cost: can(req, "costing.view"), pay: can(req, "payments.view") });
+
+/** Figures with the money the user may not see left out (null). */
+function masked(values: Figures | null, shown: MoneyShown) {
+  if (!values) return null;
+
+  return {
+    ...values,
+    cost: shown.cost ? values.cost : null,
+    cuttingPay: shown.pay ? values.cuttingPay : null,
+    payable: shown.pay ? values.payable : null,
+  };
+}
+
+const maskedSeason = (season: ReturnType<typeof dto>, shown: MoneyShown) => ({
+  ...season,
+  figures: masked(season.figures, shown),
+});
+
+/** A season's figures: as saved when it ended, or worked out live while it is open. */
+async function figuresOf(season: ReturnType<typeof dto>): Promise<Figures> {
+  return season.figures ?? (await figures(prisma, season.startDate, season.endDate ?? factoryToday()));
+}
+
 /** What ending the season today would meet, its cutting pay, and its figures (saved ones once ended). */
-async function closeCheck(id: string) {
+async function closeCheck(id: string, shown: MoneyShown) {
   const season = await get(id);
-  const [saved] = await prisma.$queryRaw<{ closing: unknown }[]>`SELECT closing FROM seasons WHERE id = ${id}::uuid`;
   const to = season.endDate ?? factoryToday();
+  const pay = await payCheck(prisma, id);
 
   return {
     blockers: season.status === "OPEN" ? await closeBlockers(prisma, season.startDate, to) : [],
-    cuttingPay: await payCheck(prisma, id),
-    figures:
-      (saved?.closing as Awaited<ReturnType<typeof figures>> | null) ?? (await figures(prisma, season.startDate, to)),
+    cuttingPay: pay.map((person) => ({ ...person, earned: shown.pay ? person.earned : null })),
+    figures: masked(await figuresOf(season), shown),
+  };
+}
+
+/**
+ * A season at a glance: its figures and every lot worked in it, with what was done to each in the
+ * season. A lot started before it is "carried in"; one still open after it ended "carries on".
+ */
+async function summary(id: string, shown: MoneyShown) {
+  const season = await get(id);
+  const from = season.startDate;
+  const to = season.endDate ?? factoryToday();
+  const lots = await prisma.$queryRaw<
+    {
+      id: string;
+      lot_number: string;
+      item: string;
+      status: string;
+      production_date: Date;
+      cut: number;
+      stitched: number;
+      packed: number;
+    }[]
+  >`
+    SELECT * FROM (
+      SELECT l.id, l.lot_number, l.article_name AS item, l.status, l.production_date,
+             (SELECT COALESCE(sum(total_accepted_pieces), 0) FROM cutting_batches WHERE lot_id = l.id
+                AND status = 'FINALIZED' AND cutting_date BETWEEN ${from}::date AND ${to}::date)::int AS cut,
+             (SELECT COALESCE(sum(good), 0) FROM stitching_receipts WHERE lot_id = l.id
+                AND status = 'POSTED' AND receipt_date BETWEEN ${from}::date AND ${to}::date)::int AS stitched,
+             (SELECT COALESCE(sum(pieces), 0) FROM packing_entries WHERE lot_id = l.id
+                AND status = 'POSTED' AND pack_date BETWEEN ${from}::date AND ${to}::date)::int AS packed
+      FROM production_lots l
+      WHERE l.production_date <= ${to}::date
+    ) x
+    WHERE cut + stitched + packed > 0
+    ORDER BY production_date DESC, lot_number
+    LIMIT 1000`;
+
+  return {
+    season: maskedSeason(season, shown),
+    figures: masked(await figuresOf(season), shown),
+    lots: lots.map((lot) => ({
+      lotId: lot.id,
+      lotNumber: lot.lot_number,
+      item: lot.item,
+      status: lot.status,
+      productionDate: day(lot.production_date)!,
+      cut: lot.cut,
+      stitched: lot.stitched,
+      packed: lot.packed,
+      carriedIn: day(lot.production_date)! < from,
+      carriesOn: season.status === "CLOSED" && lot.status === "ACTIVE",
+    })),
   };
 }
 
@@ -428,40 +516,57 @@ export function seasonRoutes(): Router {
   const view = requirePermission("seasons.view");
   const manage = requirePermission("seasons.manage");
 
-  router.get("/", view, (async (_req, res) => {
-    res.json({ success: true, data: await list() });
+  router.get("/", view, (async (req, res) => {
+    const data = await list();
+    const shown = moneyShown(req);
+
+    res.json({
+      success: true,
+      data: {
+        ...data,
+        seasons: data.seasons.map((season) => maskedSeason(season, shown)),
+        current: data.current && maskedSeason(data.current, shown),
+      },
+    });
   }) satisfies RequestHandler);
 
   router.get("/:id", view, (async (req, res) => {
-    res.json({ success: true, data: { season: await get(idOf(req)) } });
+    res.json({ success: true, data: { season: maskedSeason(await get(idOf(req)), moneyShown(req)) } });
+  }) satisfies RequestHandler);
+
+  router.get("/:id/summary", view, (async (req, res) => {
+    res.json({ success: true, data: await summary(idOf(req), moneyShown(req)) });
   }) satisfies RequestHandler);
 
   router.post("/", manage, (async (req, res) => {
     const season = await start(actorOf(req), startSchema.parse(req.body), clientMeta(req));
 
-    res.status(201).json({ success: true, data: { season } });
+    res.status(201).json({ success: true, data: { season: maskedSeason(season, moneyShown(req)) } });
   }) satisfies RequestHandler);
 
   router.patch("/:id", manage, (async (req, res) => {
     const season = await update(actorOf(req), idOf(req), updateSchema.parse(req.body), clientMeta(req));
 
-    res.json({ success: true, data: { season } });
+    res.json({ success: true, data: { season: maskedSeason(season, moneyShown(req)) } });
   }) satisfies RequestHandler);
 
   router.get("/:id/close-check", view, (async (req, res) => {
-    res.json({ success: true, data: await closeCheck(idOf(req)) });
+    res.json({ success: true, data: await closeCheck(idOf(req), moneyShown(req)) });
   }) satisfies RequestHandler);
 
   router.post("/:id/reopen", requirePermission("seasons.reopen"), (async (req, res) => {
     const { reason } = reopenSchema.parse(req.body);
 
-    res.json({ success: true, data: { season: await reopen(actorOf(req), idOf(req), reason, clientMeta(req)) } });
+    res.json({
+      success: true,
+      data: { season: maskedSeason(await reopen(actorOf(req), idOf(req), reason, clientMeta(req)), moneyShown(req)) },
+    });
   }) satisfies RequestHandler);
 
   router.post("/:id/end", manage, (async (req, res) => {
     const season = await end(actorOf(req), idOf(req), endSchema.parse(req.body ?? {}), clientMeta(req));
 
-    res.json({ success: true, data: { season } });
+    res.json({ success: true, data: { season: maskedSeason(season, moneyShown(req)) } });
   }) satisfies RequestHandler);
 
   return router;
