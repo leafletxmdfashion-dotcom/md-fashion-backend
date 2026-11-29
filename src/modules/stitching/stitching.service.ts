@@ -2,6 +2,7 @@ import { prisma, Prisma, transaction } from "../../db/prisma";
 import { factoryToday } from "../../lib/business-date";
 import { AppError, ErrorCode, errors } from "../../lib/errors";
 import { columnFilters, contains, orderBy, page, where } from "../../lib/list-query";
+import { activeAtSeason, rateAtSeason, throughSeason } from "../../lib/season-query";
 import { recordAudit } from "../audit/audit.service";
 import { assertLotOpenForWork } from "../costing/costing";
 import { postableDate } from "../seasons/seasons";
@@ -550,6 +551,7 @@ export const stitchingService = {
 
   async listIssues(query: IssueListQuery, showMoney: boolean) {
     const clauses = columnFilters(ISSUE_COLUMNS, query);
+    const seasonId = typeof query.seasonId === "string" ? query.seasonId : undefined;
 
     if (query.search) {
       const pattern = contains(query.search);
@@ -564,16 +566,23 @@ export const stitchingService = {
 
     if (query.karigarId) clauses.push(Prisma.sql`i.karigar_id = ${query.karigarId}::uuid`);
 
-    if (query.ratePending) clauses.push(Prisma.sql`i.rate IS NULL AND i.status = 'POSTED'`);
+    if (query.ratePending) clauses.push(Prisma.sql`i.period_rate IS NULL AND i.period_status = 'POSTED'`);
 
     const filter = where(clauses);
     const order = orderBy(ISSUE_COLUMNS, query, "i.issue_date DESC", "i.number DESC");
 
     const from = Prisma.sql`
-      FROM stitching_issues i
+      FROM (SELECT source.*, CASE WHEN ${activeAtSeason("source.reversed_at", seasonId)} THEN 'POSTED' ELSE 'REVERSED' END AS period_status,
+                   ${rateAtSeason("source", "STITCHING_ISSUE", seasonId)} AS period_rate
+            FROM stitching_issues source) i
       JOIN production_lots lp ON lp.id = i.lot_id
-      JOIN LATERAL (SELECT sum(quantity)::int AS issued, sum(received)::int AS received
-                    FROM stitching_issue_lines WHERE issue_id = i.id) t ON true`;
+      JOIN LATERAL (SELECT sum(quantity)::int AS issued,
+        ${seasonId ? Prisma.sql`(SELECT COALESCE(sum(rl.received), 0)::int FROM stitching_receipt_lines rl
+          JOIN stitching_receipts r ON r.id = rl.receipt_id WHERE r.issue_id = i.id
+            AND ${activeAtSeason("r.reversed_at", seasonId)} AND ${throughSeason("r.season_id", seasonId)}
+            AND r.receipt_date <= COALESCE((SELECT end_date FROM seasons WHERE id = ${seasonId}::uuid), 'infinity'::date))`
+          : Prisma.sql`sum(received)::int`} AS received
+        FROM stitching_issue_lines WHERE issue_id = i.id) t ON true`;
 
     const [rows, [summary], [pending]] = await Promise.all([
       prisma.$queryRaw<
@@ -594,13 +603,13 @@ export const stitchingService = {
           received: number;
         }[]
       >`
-        SELECT i.id, i.number, i.issue_date::text AS issue_date, i.status, i.operation, i.rate::text AS rate,
+        SELECT i.id, i.number, i.issue_date::text AS issue_date, i.period_status AS status, i.operation, i.period_rate::text AS rate,
                i.team_id, i.karigar_id, i.team_name, lp.id AS lot_id, lp.lot_number, lp.article_name, t.issued, t.received
         ${from} ${filter} ${order} ${page(query)}`,
       prisma.$queryRaw<{ total: number; wip: number; open: number }[]>`
         SELECT count(*)::int AS total,
-               COALESCE(sum(t.issued - t.received) FILTER (WHERE i.status = 'POSTED'), 0)::int AS wip,
-               count(*) FILTER (WHERE i.status = 'POSTED' AND t.issued > t.received)::int AS open
+               COALESCE(sum(t.issued - t.received) FILTER (WHERE i.period_status = 'POSTED'), 0)::int AS wip,
+               count(*) FILTER (WHERE i.period_status = 'POSTED' AND t.issued > t.received)::int AS open
         ${from} ${filter}`,
       // Whatever the filters: posted issues whose rate is still to be set.
       prisma.$queryRaw<{ count: number }[]>`
@@ -629,7 +638,7 @@ export const stitchingService = {
     };
   },
 
-  async getIssue(id: string, showMoney: boolean) {
+  async getIssue(id: string, showMoney: boolean, seasonId?: string) {
     const issue = await prisma.stitchingIssue.findUnique({
       where: { id },
       include: {
@@ -652,28 +661,52 @@ export const stitchingService = {
 
     if (!issue) throw errors.notFound("Stitching issue");
 
+    const [historical] = seasonId ? await prisma.$queryRaw<{ active: boolean; rate: string | null }[]>`
+      SELECT ${activeAtSeason("i.reversed_at", seasonId)} AS active,
+             (${rateAtSeason("i", "STITCHING_ISSUE", seasonId)})::text AS rate
+      FROM stitching_issues i WHERE i.id = ${id}::uuid` : [];
+    const receiptStates = seasonId ? await prisma.$queryRaw<{ id: string; active: boolean }[]>`
+      SELECT r.id, ${activeAtSeason("r.reversed_at", seasonId)} AS active FROM stitching_receipts r
+      WHERE r.issue_id = ${id}::uuid AND ${throughSeason("r.season_id", seasonId)}
+        AND r.receipt_date <= COALESCE((SELECT end_date FROM seasons WHERE id = ${seasonId}::uuid), 'infinity'::date)` : null;
+    const states = receiptStates ? new Map(receiptStates.map((row) => [row.id, row.active])) : null;
+    const receipts = states ? issue.receipts.filter((receipt) => states.has(receipt.id)) : issue.receipts;
+    const effectiveRate = historical ? historical.rate : issue.rate?.toFixed(2) ?? null;
+    const issueActive = historical ? historical.active : issue.status === "POSTED";
+
+    const visibleEarnings = seasonId && showMoney ? await prisma.$queryRaw<{ id: string }[]>`
+      SELECT l.id FROM karigar_ledger l WHERE l.source_type = 'STITCHING' AND l.type = 'EARNING'
+        AND l.source_id IN (SELECT id FROM stitching_receipts WHERE issue_id = ${id}::uuid)
+        AND ${throughSeason("l.season_id", seasonId)}
+        AND l.entry_date <= COALESCE((SELECT end_date FROM seasons WHERE id = ${seasonId}::uuid), 'infinity'::date)` : null;
+
     const earnings = showMoney
       ? await prisma.karigarLedgerEntry.findMany({
           where: {
             sourceType: "STITCHING",
-            sourceId: { in: issue.receipts.map((receipt) => receipt.id) },
+            sourceId: { in: receipts.map((receipt) => receipt.id) },
             type: "EARNING",
+            ...(visibleEarnings ? { id: { in: visibleEarnings.map((row) => row.id) } } : {}),
           },
           select: { sourceId: true, karigarId: true, amount: true },
         })
       : [];
 
-    const rateChanges = showMoney ? await rateHistory("STITCHING_ISSUE", issue.id) : [];
+    const rateChanges = showMoney ? await rateHistory("STITCHING_ISSUE", issue.id, seasonId) : [];
     const linesById = new Map(issue.lines.map((line) => [line.id, line]));
+    const receivedAtClose = new Map<string, number>();
+    if (states) for (const receipt of receipts) if (states.get(receipt.id)) for (const line of receipt.lines) {
+      receivedAtClose.set(line.issueLineId, (receivedAtClose.get(line.issueLineId) ?? 0) + line.received);
+    }
 
     return {
       id: issue.id,
       number: issue.number,
-      status: issue.status,
+      status: historical ? (issueActive ? "POSTED" : "REVERSED") : issue.status,
       date: issue.issueDate.toISOString().slice(0, 10),
       operation: issue.operation,
-      rate: showMoney ? (issue.rate?.toFixed(2) ?? null) : null,
-      ratePending: issue.rate === null,
+      rate: showMoney && effectiveRate !== null ? new Prisma.Decimal(effectiveRate).toFixed(2) : null,
+      ratePending: effectiveRate === null,
       rateChanges: showMoney ? rateChanges : null,
       splitMethod: issue.splitMethod,
       notes: issue.notes,
@@ -690,17 +723,17 @@ export const stitchingService = {
         colour: line.colour,
         sizeLabel: line.sizeLabel,
         quantity: line.quantity,
-        received: line.received,
-        outstanding: issue.status === "POSTED" ? line.quantity - line.received : 0,
+        received: states ? (receivedAtClose.get(line.id) ?? 0) : line.received,
+        outstanding: issueActive ? line.quantity - (states ? (receivedAtClose.get(line.id) ?? 0) : line.received) : 0,
       })),
-      receipts: issue.receipts.map((receipt) => ({
+      receipts: receipts.map((receipt) => ({
         id: receipt.id,
         number: receipt.number,
-        status: receipt.status,
+        status: states ? (states.get(receipt.id) ? "POSTED" : "REVERSED") : receipt.status,
         date: receipt.receiptDate.toISOString().slice(0, 10),
         splitMethod: receipt.splitMethod,
         good: receipt.good,
-        earning: showMoney ? receipt.earning.toFixed(2) : null,
+        earning: showMoney ? (historical ? new Prisma.Decimal(effectiveRate ?? 0).times(receipt.good).toFixed(2) : receipt.earning.toFixed(2)) : null,
         notes: receipt.notes,
         lines: receipt.lines
           .map((line) => ({
@@ -721,13 +754,13 @@ export const stitchingService = {
           : null,
         createdBy: receipt.createdBy.name,
         createdAt: receipt.createdAt,
-        reversal: receipt.reversedAt
+        reversal: receipt.reversedAt && !(states?.get(receipt.id))
           ? { at: receipt.reversedAt, by: receipt.reversedBy?.name ?? null, reason: receipt.reversalReason }
           : null,
       })),
       createdBy: issue.createdBy.name,
       createdAt: issue.createdAt,
-      reversal: issue.reversedAt
+      reversal: issue.reversedAt && !historical?.active
         ? { at: issue.reversedAt, by: issue.reversedBy?.name ?? null, reason: issue.reversalReason }
         : null,
     };
@@ -1353,7 +1386,7 @@ export const stitchingService = {
     const filter = where(clauses);
 
     const source = Prisma.sql`
-      (SELECT rl.id, r.receipt_date AS date, 'RECEIPT' AS source, r.number, r.lot_id, lp.lot_number, lp.article_name,
+      (SELECT rl.id, r.receipt_date AS date, r.season_id, 'RECEIPT' AS source, r.number, r.lot_id, lp.lot_number, lp.article_name,
               i.team_name, rl.colour, rl.size_label, rl.reject AS quantity, rl.reject_reason AS reason
        FROM stitching_receipt_lines rl
        JOIN stitching_receipts r ON r.id = rl.receipt_id AND r.status = 'POSTED'
@@ -1361,7 +1394,7 @@ export const stitchingService = {
        JOIN production_lots lp ON lp.id = r.lot_id
        WHERE rl.reject > 0
        UNION ALL
-       SELECT rr.id, rr.resolved_on, 'REWORK', w.number, w.lot_id, lp.lot_number, lp.article_name,
+       SELECT rr.id, rr.resolved_on, rr.season_id, 'REWORK', w.number, w.lot_id, lp.lot_number, lp.article_name,
               i.team_name, w.colour, w.size_label, rr.failed, rr.failed_reason
        FROM rework_resolutions rr
        JOIN rework_items w ON w.id = rr.rework_id

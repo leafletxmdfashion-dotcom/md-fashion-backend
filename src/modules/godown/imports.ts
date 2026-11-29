@@ -6,6 +6,7 @@ import { businessDate, factoryToday } from "../../lib/business-date";
 import { AppError, ErrorCode, errors } from "../../lib/errors";
 import { contains, page } from "../../lib/list-query";
 import { actorOf, can, clientMeta } from "../../lib/request";
+import { activeAtSeason } from "../../lib/season-query";
 import { articleService } from "../articles/article.service";
 import { recordAudit } from "../audit/audit.service";
 import { requireAuth } from "../auth/auth.middleware";
@@ -93,6 +94,7 @@ const STATUSES = ["POSTED", "REVERSED"] as const;
 
 export const importListSchema = z.object({
   search: z.string().trim().max(100).optional(),
+  seasonId: z.uuid().optional(),
   status: z.enum(STATUSES).optional(),
   page: z.coerce.number().int().min(1).max(100_000).default(1),
   pageSize: z.coerce.number().int().min(1).max(100).default(25),
@@ -125,13 +127,15 @@ interface ImportRow {
   reversal_reason: string | null;
 }
 
-const IMPORT_SELECT = Prisma.sql`
+const importSelect = (seasonId?: string) => Prisma.sql`
   SELECT v.id, v.number, v.import_date::text AS import_date, v.vendor, v.bill_no, v.notes, v.pieces,
-         v.amount::text AS amount, v.status,
+         v.amount::text AS amount, CASE WHEN ${activeAtSeason("v.reversed_at", seasonId)} THEN 'POSTED' ELSE 'REVERSED' END AS status,
          (SELECT count(DISTINCT article_id)::int FROM vendor_import_lines WHERE import_id = v.id) AS items,
          (SELECT string_agg(DISTINCT a.name, ', ') FROM vendor_import_lines il JOIN articles a ON a.id = il.article_id
            WHERE il.import_id = v.id) AS item_names,
-         cu.name AS created_by, v.created_at, v.reversed_at, ru.name AS reversed_by, v.reversal_reason
+         cu.name AS created_by, v.created_at,
+         CASE WHEN ${activeAtSeason("v.reversed_at", seasonId)} THEN NULL ELSE v.reversed_at END AS reversed_at,
+         ru.name AS reversed_by, v.reversal_reason
   FROM vendor_imports v
   JOIN users cu ON cu.id = v.created_by
   LEFT JOIN users ru ON ru.id = v.reversed_by`;
@@ -167,7 +171,11 @@ function numberOf(text: string): number | null {
 async function list(query: z.infer<typeof importListSchema>, showMoney: boolean) {
   const clauses: Prisma.Sql[] = [Prisma.sql`true`];
 
-  if (query.status) clauses.push(Prisma.sql`v.status = ${query.status}`);
+  if (query.seasonId) clauses.push(Prisma.sql`v.season_id = ${query.seasonId}::uuid`);
+
+  if (query.status) clauses.push(query.status === "POSTED"
+    ? activeAtSeason("v.reversed_at", query.seasonId)
+    : Prisma.sql`NOT ${activeAtSeason("v.reversed_at", query.seasonId)}`);
 
   if (query.search) {
     const pattern = contains(query.search);
@@ -181,12 +189,12 @@ async function list(query: z.infer<typeof importListSchema>, showMoney: boolean)
 
   const filter = Prisma.sql`WHERE ${Prisma.join(clauses, " AND ")}`;
   const [rows, [summary]] = await Promise.all([
-    prisma.$queryRaw<ImportRow[]>`${IMPORT_SELECT} ${filter} ORDER BY v.import_date DESC, v.number DESC ${page(query)}`,
+    prisma.$queryRaw<ImportRow[]>`${importSelect(query.seasonId)} ${filter} ORDER BY v.import_date DESC, v.number DESC ${page(query)}`,
     prisma.$queryRaw<{ total: number; pieces: number; amount: string; vendors: number }[]>`
       SELECT count(*)::int AS total,
-             COALESCE(sum(v.pieces) FILTER (WHERE v.status = 'POSTED'), 0)::int AS pieces,
-             COALESCE(sum(v.amount) FILTER (WHERE v.status = 'POSTED'), 0)::text AS amount,
-             count(DISTINCT lower(v.vendor)) FILTER (WHERE v.status = 'POSTED')::int AS vendors
+             COALESCE(sum(v.pieces) FILTER (WHERE ${activeAtSeason("v.reversed_at", query.seasonId)}), 0)::int AS pieces,
+             COALESCE(sum(v.amount) FILTER (WHERE ${activeAtSeason("v.reversed_at", query.seasonId)}), 0)::text AS amount,
+             count(DISTINCT lower(v.vendor)) FILTER (WHERE ${activeAtSeason("v.reversed_at", query.seasonId)})::int AS vendors
       FROM vendor_imports v ${filter}`,
   ]);
 
@@ -202,8 +210,8 @@ async function list(query: z.infer<typeof importListSchema>, showMoney: boolean)
   };
 }
 
-async function get(id: string, showMoney: boolean) {
-  const [row] = await prisma.$queryRaw<ImportRow[]>`${IMPORT_SELECT} WHERE v.id = ${id}::uuid`;
+async function get(id: string, showMoney: boolean, seasonId?: string) {
+  const [row] = await prisma.$queryRaw<ImportRow[]>`${importSelect(seasonId)} WHERE v.id = ${id}::uuid`;
 
   if (!row) throw errors.notFound("Import");
 
@@ -277,6 +285,7 @@ async function create(actor: AuthContext, input: ImportInput, meta: ClientMeta) 
 
     const amounts = input.lines.map((line) => toPaisa(line.rate) * BigInt(line.quantity));
     const total = amounts.reduce((sum, amount) => sum + amount, 0n);
+    if (total > 99_999_999_999_999n) throw fieldError("lines", "Bill total is too large.");
     const pieces = input.lines.reduce((sum, line) => sum + line.quantity, 0);
     const date = new Date(input.importDate);
     const created = await tx.vendorImport.create({
@@ -418,7 +427,8 @@ export function importRoutes(): Router {
   }) satisfies RequestHandler);
 
   router.get("/:id", view, (async (req, res) => {
-    res.json({ success: true, data: { import: await get(idOf(req), showMoney(req)) } });
+    const { seasonId } = z.object({ seasonId: z.uuid().optional() }).parse(req.query);
+    res.json({ success: true, data: { import: await get(idOf(req), showMoney(req), seasonId) } });
   }) satisfies RequestHandler);
 
   router.post("/", manage, (async (req, res) => {

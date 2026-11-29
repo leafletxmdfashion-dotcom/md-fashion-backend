@@ -81,8 +81,9 @@ async function packerRows(req: Request) {
   const query = z.object({ ...staffQuerySchema.shape, ...rowQueryFields(specs) }).parse(req.query) as RowQuery & {
     dateFrom?: string;
     dateTo?: string;
+    seasonId?: string;
   };
-  const { staff } = await packingService.staff({ dateFrom: query.dateFrom, dateTo: query.dateTo }, money);
+  const { staff } = await packingService.staff({ dateFrom: query.dateFrom, dateTo: query.dateTo, seasonId: query.seasonId }, money);
   return { ...queryRows(staff, specs, query, packerHaystack), money };
 }
 
@@ -175,7 +176,8 @@ export function packingRoutes(): Router {
   }) satisfies RequestHandler);
 
   router.get("/entries/:id", view, (async (req, res) => {
-    res.json({ success: true, data: { entry: await packingService.getEntry(idOf(req), showMoney(req)) } });
+    const { seasonId } = z.object({ seasonId: z.uuid().optional() }).parse(req.query);
+    res.json({ success: true, data: { entry: await packingService.getEntry(idOf(req), showMoney(req), seasonId) } });
   }) satisfies RequestHandler);
 
   router.get("/lines", view, (async (req, res) => {

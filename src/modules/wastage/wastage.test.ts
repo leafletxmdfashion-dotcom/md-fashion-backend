@@ -36,6 +36,86 @@ async function makeOne(client: TestClient, body: object): Promise<any> {
 }
 
 describe("items made from wastage", () => {
+  it("saves a separate stitching rate for each item in one entry", async () => {
+    const { owner, teamId } = await stitchedLot();
+    const res = await owner.send("post", "/api/v1/wastage/entries", {
+      entryDate: today,
+      operation: "Full stitching",
+      teamId,
+      items: [
+        {
+          article: { name: "Baba set", code: null },
+          rate: 12.5,
+          sizes: [
+            { sizeLabel: "20", quantity: 10 },
+            { sizeLabel: "22", quantity: 6 },
+          ],
+        },
+        { article: { name: "Kattu", code: null }, rate: 8, sizes: [{ sizeLabel: "M", quantity: 5 }] },
+      ],
+    });
+
+    expect(res.status, JSON.stringify(res.body)).toBe(201);
+    expect(res.body.data.entries.map((entry: { issue: { rate: string } }) => entry.issue.rate)).toEqual([
+      "12.50",
+      "8.00",
+    ]);
+
+    for (const entry of res.body.data.entries) {
+      const issue = (await owner.get(`/api/v1/stitching/issues/${entry.issue.id}`)).body.data.issue;
+      await post(owner, `/api/v1/stitching/issues/${entry.issue.id}/receipts`, {
+        receiptDate: today,
+        lines: issue.lines.map((line: { id: string; quantity: number }) => ({
+          issueLineId: line.id,
+          good: line.quantity,
+          rework: 0,
+          reject: 0,
+        })),
+      });
+    }
+    const totals = await Promise.all(
+      res.body.data.entries.map(
+        async (entry: { lot: { id: string } }) =>
+          (await owner.get(`/api/v1/costing/lots/${entry.lot.id}`)).body.data.lot.total as string,
+      ),
+    );
+    expect(totals).toEqual(["200.00", "40.00"]);
+  });
+
+  it("rejects repeated resolved items and leaves no entries", async () => {
+    const { owner, teamId } = await stitchedLot();
+    const res = await owner.send("post", "/api/v1/wastage/entries", {
+      entryDate: today,
+      operation: "Full stitching",
+      teamId,
+      items: [
+        { article: { name: "Baba set", code: null }, rate: null, sizes: [{ sizeLabel: "20", quantity: 10 }] },
+        { article: { name: "baba SET", code: null }, rate: 0, sizes: [{ sizeLabel: "22", quantity: 5 }] },
+      ],
+    });
+    expect(res.status).toBe(400);
+    expect((await sql("SELECT count(*)::int AS n FROM wastage_entries")).rows[0].n).toBe(0);
+  });
+
+  it("keeps pending and zero rates distinct and rejects mixed request formats", async () => {
+    const { owner, teamId } = await stitchedLot();
+    const body = {
+      entryDate: today,
+      operation: "Full stitching",
+      teamId,
+      items: [
+        { article: { name: "Pending item", code: null }, rate: null, sizes: [{ sizeLabel: "M", quantity: 2 }] },
+        { article: { name: "Free item", code: null }, rate: 0, sizes: [{ sizeLabel: "M", quantity: 3 }] },
+      ],
+    };
+    const mixed = await owner.send("post", "/api/v1/wastage/entries", { ...body, rate: 5, lines: [] });
+    expect(mixed.status).toBe(400);
+    const made = await owner.send("post", "/api/v1/wastage/entries", body);
+    expect(made.status, JSON.stringify(made.body)).toBe(201);
+    expect(made.body.data.entries.map((entry: { issue: { rate: string | null; ratePending: boolean } }) => entry.issue))
+      .toEqual([expect.objectContaining({ rate: null, ratePending: true }), expect.objectContaining({ rate: "0.00", ratePending: false })]);
+  });
+
   it("lists several items in one form: each its own lot, issued to the team, no fabric and no cost", async () => {
     const { owner, teamId } = await stitchedLot();
     const before = await costs();

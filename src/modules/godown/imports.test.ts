@@ -179,6 +179,8 @@ describe("vendor imports", () => {
     expect((await send([{ article: { id: articleId }, sizeLabel: "M", quantity: 1, rate: 1.555 }])).status).toBe(400);
     expect((await send([{ article: { id: articleId }, sizeLabel: "M", quantity: 0, rate: 1 }])).status).toBe(400);
     expect((await send([])).status).toBe(400);
+    const tooLarge = await send([{ article: { id: articleId }, sizeLabel: "M", quantity: 1_000_000, rate: 9_999_999 }]);
+    expect(tooLarge.status).toBe(400);
     expect((await owner.send("post", "/api/v1/godown/imports", { ...bill(articleId), vendor: " " })).status).toBe(400);
     // Nothing was posted by any of them.
     expect((await sql("SELECT count(*)::int AS n FROM vendor_imports")).rows[0].n).toBe(0);

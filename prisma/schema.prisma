@@ -280,6 +280,10 @@ model FabricInward {
   @@index([fabricId, inwardDate(sort: Desc)], map: "fabric_inwards_fabric_idx")
   @@index([fabricId], map: "fabric_inwards_pending_idx", where: raw("((bill_status = 'PENDING'::text) AND (reversed_at IS NULL))"))
   @@index([searchText(ops: raw("gin_trgm_ops"))], map: "fabric_inwards_search_idx", type: Gin)
+  seasonId String? @map("season_id") @db.Uuid
+  season Season? @relation(fields: [seasonId], references: [id], onDelete: NoAction, onUpdate: NoAction)
+
+  @@index([seasonId], map: "fabric_inwards_season_idx")
   @@map("fabric_inwards")
 }
 
@@ -309,6 +313,10 @@ model FabricMovement {
   // balances read it index-only. Prisma has no INCLUDE syntax and sees all five columns.
   @@index([fabricId, movementDate, seq, qtyIn, qtyOut], map: "fabric_movements_fabric_idx")
   @@index([type, movementDate(sort: Desc), seq(sort: Desc)], map: "fabric_movements_type_date_idx")
+  seasonId String? @map("season_id") @db.Uuid
+  season Season? @relation(fields: [seasonId], references: [id], onDelete: NoAction, onUpdate: NoAction)
+
+  @@index([seasonId], map: "fabric_movements_season_idx")
   @@map("fabric_movements")
 }
 
@@ -381,6 +389,10 @@ model KarigarLedgerEntry {
   @@unique([sourceType, sourceId, karigarId, type], map: "karigar_ledger_once")
   @@index([karigarId, entryDate], map: "karigar_ledger_karigar_idx")
   @@index([entryDate(sort: Desc), seq(sort: Desc)], map: "karigar_ledger_date_idx")
+  seasonId String? @map("season_id") @db.Uuid
+  season Season? @relation(fields: [seasonId], references: [id], onDelete: NoAction, onUpdate: NoAction)
+
+  @@index([seasonId], map: "karigar_ledger_season_idx")
   @@map("karigar_ledger")
 }
 
@@ -469,6 +481,10 @@ model ProductionLot {
 
   @@index([productionDate(sort: Desc), createdAt(sort: Desc)], map: "production_lots_date_idx")
   @@index([searchText(ops: raw("gin_trgm_ops"))], map: "production_lots_search_idx", type: Gin)
+  seasonId String? @map("season_id") @db.Uuid
+  season Season? @relation(fields: [seasonId], references: [id], onDelete: NoAction, onUpdate: NoAction)
+
+  @@index([seasonId], map: "production_lots_season_idx")
   @@map("production_lots")
 }
 
@@ -534,6 +550,10 @@ model CuttingBatch {
 
   @@index([cuttingDate(sort: Desc), number(sort: Desc)], map: "cutting_batches_date_idx")
   @@index([lotId, number], map: "cutting_batches_lot_idx")
+  seasonId String? @map("season_id") @db.Uuid
+  season Season? @relation(fields: [seasonId], references: [id], onDelete: NoAction, onUpdate: NoAction)
+
+  @@index([seasonId], map: "cutting_batches_season_idx")
   @@map("cutting_batches")
 }
 
@@ -648,6 +668,10 @@ model CuttingMovement {
 
   @@index([batchId, seq], map: "cutting_movements_batch_idx")
   @@index([lotId, seq], map: "cutting_movements_lot_idx")
+  seasonId String? @map("season_id") @db.Uuid
+  season Season? @relation(fields: [seasonId], references: [id], onDelete: NoAction, onUpdate: NoAction)
+
+  @@index([seasonId], map: "cutting_movements_season_idx")
   @@map("cutting_movements")
 }
 
@@ -682,6 +706,10 @@ model LotCost {
 
   @@unique([sourceId, kind], map: "lot_costs_once_idx", where: raw("(reversal_of IS NULL)"))
   @@index([lotId, seq], map: "lot_costs_lot_idx")
+  seasonId String? @map("season_id") @db.Uuid
+  season Season? @relation(fields: [seasonId], references: [id], onDelete: NoAction, onUpdate: NoAction)
+
+  @@index([seasonId], map: "lot_costs_season_idx")
   @@map("lot_costs")
 }
 
@@ -761,6 +789,10 @@ model StitchingIssue {
   @@index([lotId], map: "stitching_issues_lot_idx")
   @@index([teamId], map: "stitching_issues_team_idx")
   @@index([karigarId], map: "stitching_issues_karigar_idx", where: raw("(karigar_id IS NOT NULL)"))
+  seasonId String? @map("season_id") @db.Uuid
+  season Season? @relation(fields: [seasonId], references: [id], onDelete: NoAction, onUpdate: NoAction)
+
+  @@index([seasonId], map: "stitching_issues_season_idx")
   @@map("stitching_issues")
 }
 
@@ -820,6 +852,10 @@ model StitchingReceipt {
 
   @@index([issueId], map: "stitching_receipts_issue_idx")
   @@index([lotId], map: "stitching_receipts_lot_idx")
+  seasonId String? @map("season_id") @db.Uuid
+  season Season? @relation(fields: [seasonId], references: [id], onDelete: NoAction, onUpdate: NoAction)
+
+  @@index([seasonId], map: "stitching_receipts_season_idx")
   @@map("stitching_receipts")
 }
 
@@ -887,6 +923,10 @@ model ReworkResolution {
   createdBy    User       @relation(fields: [createdById], references: [id], onDelete: NoAction, onUpdate: NoAction)
 
   @@index([reworkId], map: "rework_resolutions_rework_idx")
+  seasonId String? @map("season_id") @db.Uuid
+  season Season? @relation(fields: [seasonId], references: [id], onDelete: NoAction, onUpdate: NoAction)
+
+  @@index([seasonId], map: "rework_resolutions_season_idx")
   @@map("rework_resolutions")
 }
 
@@ -925,6 +965,10 @@ model PackingEntry {
   @@index([lotId], map: "packing_entries_lot_idx")
   @@index([packerId, packDate], map: "packing_entries_packer_idx")
   @@index([teamId, packDate], map: "packing_entries_team_idx", where: raw("(team_id IS NOT NULL)"))
+  seasonId String? @map("season_id") @db.Uuid
+  season Season? @relation(fields: [seasonId], references: [id], onDelete: NoAction, onUpdate: NoAction)
+
+  @@index([seasonId], map: "packing_entries_season_idx")
   @@map("packing_entries")
 }
 
@@ -973,6 +1017,10 @@ model Dispatch {
   movements      GodownMovement[]
 
   @@index([dispatchDate(sort: Desc), number(sort: Desc)], map: "dispatches_date_idx")
+  seasonId String? @map("season_id") @db.Uuid
+  season Season? @relation(fields: [seasonId], references: [id], onDelete: NoAction, onUpdate: NoAction)
+
+  @@index([seasonId], map: "dispatches_season_idx")
   @@map("dispatches")
 }
 
@@ -1006,6 +1054,10 @@ model GodownMovement {
   @@index([dispatchId], map: "godown_movements_dispatch_idx", where: raw("(dispatch_id IS NOT NULL)"))
   @@index([packingEntryId], map: "godown_movements_packing_idx", where: raw("(packing_entry_id IS NOT NULL)"))
   @@index([importId], map: "godown_movements_import_idx", where: raw("(import_id IS NOT NULL)"))
+  seasonId String? @map("season_id") @db.Uuid
+  season Season? @relation(fields: [seasonId], references: [id], onDelete: NoAction, onUpdate: NoAction)
+
+  @@index([seasonId], map: "godown_movements_season_idx")
   @@map("godown_movements")
 }
 
@@ -1083,6 +1135,10 @@ model WastageEntry {
   lines          WastageEntryLine[]
 
   @@index([entryDate(sort: Desc), number(sort: Desc)], map: "wastage_entries_date_idx")
+  seasonId String? @map("season_id") @db.Uuid
+  season Season? @relation(fields: [seasonId], references: [id], onDelete: NoAction, onUpdate: NoAction)
+
+  @@index([seasonId], map: "wastage_entries_season_idx")
   @@map("wastage_entries")
 }
 
@@ -1121,6 +1177,10 @@ model VendorImport {
   movements      GodownMovement[]
 
   @@index([importDate(sort: Desc), number(sort: Desc)], map: "vendor_imports_date_idx")
+  seasonId String? @map("season_id") @db.Uuid
+  season Season? @relation(fields: [seasonId], references: [id], onDelete: NoAction, onUpdate: NoAction)
+
+  @@index([seasonId], map: "vendor_imports_season_idx")
   @@map("vendor_imports")
 }
 
@@ -1162,6 +1222,22 @@ model Season {
   closing     Json?
   startedBy   User      @relation("SeasonStartedBy", fields: [startedById], references: [id], onDelete: NoAction, onUpdate: NoAction)
   closedBy    User?     @relation("SeasonClosedBy", fields: [closedById], references: [id], onDelete: NoAction, onUpdate: NoAction)
+
+  fabricInwards FabricInward[]
+  fabricMovements FabricMovement[]
+  productionLots ProductionLot[]
+  cuttingBatches CuttingBatch[]
+  cuttingMovements CuttingMovement[]
+  lotCosts LotCost[]
+  stitchingIssues StitchingIssue[]
+  stitchingReceipts StitchingReceipt[]
+  reworkResolutions ReworkResolution[]
+  wastageEntries WastageEntry[]
+  packingEntries PackingEntry[]
+  godownMovements GodownMovement[]
+  dispatches Dispatch[]
+  vendorImports VendorImport[]
+  karigarLedgerEntries KarigarLedgerEntry[]
 
   @@map("seasons")
 }

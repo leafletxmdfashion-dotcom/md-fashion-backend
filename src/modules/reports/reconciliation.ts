@@ -276,7 +276,7 @@ const CHECKS: Check[] = [
              COALESCE((SELECT sum(amount) FROM lot_costs WHERE batch_id = b.id AND kind = 'CUTTING_LABOUR'), 0)::text AS actual
       FROM cutting_batches b
       JOIN production_lots l ON l.id = b.lot_id
-      LEFT JOIN seasons s ON b.cutting_date BETWEEN s.start_date AND COALESCE(s.end_date, 'infinity')
+      LEFT JOIN seasons s ON s.id = b.season_id
       LEFT JOIN season_rates r ON r.season_id = s.id AND r.article_id = l.article_id
       WHERE b.season_pay AND b.status IN ('FINALIZED', 'REVERSED')`,
   },

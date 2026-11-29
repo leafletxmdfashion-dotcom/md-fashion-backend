@@ -17,6 +17,7 @@ import {
   type ColumnSpecs,
 } from "../../lib/list-query";
 import { actorOf, clientMeta } from "../../lib/request";
+import { activeAtSeason, throughSeason } from "../../lib/season-query";
 import { recordAudit } from "../audit/audit.service";
 import { requireAuth } from "../auth/auth.middleware";
 import { requirePermission } from "../permissions/permission.middleware";
@@ -80,8 +81,13 @@ const GROUP_SUMS = Prisma.raw(
 );
 
 /** Per lot: costs by kind and by group, pieces at each stage, cost per packed piece. */
-const LOT_ROWS = Prisma.sql`
-  SELECT l.id, l.lot_number, l.article_name, l.article_code, l.status, l.source, l.production_date,
+const postingThrough = (alias: string, dateColumn: string, seasonId?: string) => seasonId
+  ? Prisma.sql`AND ${throughSeason(`${alias}.season_id`, seasonId)} AND ${Prisma.raw(`${alias}.${dateColumn}`)} <= COALESCE((SELECT end_date FROM seasons WHERE id = ${seasonId}::uuid), 'infinity'::date)`
+  : Prisma.empty;
+const costThrough = (alias: string, seasonId?: string) => postingThrough(alias, "entry_date", seasonId);
+
+const lotRows = (seasonId?: string) => Prisma.sql`
+  SELECT l.id, l.lot_number, l.article_name, l.article_code, l.status, l.source, l.production_date, l.season_id,
          l.created_at, f.name AS fabric_name,
          lower(l.lot_number || ' ' || l.article_name || ' ' || l.article_code) AS haystack,
          COALESCE(c.total, 0) AS total, COALESCE(k.by_kind, '{}'::jsonb) AS by_kind,
@@ -97,21 +103,33 @@ const LOT_ROWS = Prisma.sql`
   LEFT JOIN LATERAL (
     SELECT sum(c.amount) AS total,
            ${GROUP_SUMS}
-    FROM lot_costs c WHERE c.lot_id = l.id
+    FROM lot_costs c WHERE c.lot_id = l.id ${costThrough("c", seasonId)}
   ) c ON true
   LEFT JOIN LATERAL (
     SELECT jsonb_object_agg(x.kind, x.amount) AS by_kind
-    FROM (SELECT kind, sum(amount) AS amount FROM lot_costs WHERE lot_id = l.id GROUP BY kind) x
+    FROM (SELECT c2.kind, sum(c2.amount) AS amount FROM lot_costs c2 WHERE c2.lot_id = l.id ${costThrough("c2", seasonId)} GROUP BY c2.kind) x
   ) k ON true
   LEFT JOIN LATERAL (
-    SELECT sum(m.made) AS cut FROM lot_made_pieces m WHERE m.lot_id = l.id
+    ${seasonId ? Prisma.sql`
+      SELECT (SELECT COALESCE(sum(o.accepted_quantity), 0) FROM cutting_outputs o JOIN cutting_batches b ON b.id = o.batch_id
+        WHERE o.lot_id = l.id AND b.status IN ('FINALIZED', 'REVERSED') AND ${activeAtSeason("b.reversed_at", seasonId)} ${postingThrough("b", "cutting_date", seasonId)})
+        + (SELECT COALESCE(sum(wl.quantity), 0) FROM wastage_entry_lines wl JOIN wastage_entries w ON w.id = wl.entry_id
+        WHERE w.lot_id = l.id AND ${activeAtSeason("w.reversed_at", seasonId)} ${postingThrough("w", "entry_date", seasonId)}) AS cut`
+      : Prisma.sql`SELECT sum(m.made) AS cut FROM lot_made_pieces m WHERE m.lot_id = l.id`}
   ) o ON true
   LEFT JOIN LATERAL (
-    SELECT (SELECT COALESCE(sum(good), 0) FROM stitching_receipts WHERE lot_id = l.id AND status = 'POSTED')
-         + (SELECT COALESCE(sum(recovered), 0) FROM rework_items WHERE lot_id = l.id AND status <> 'CANCELLED') AS good
+    ${seasonId ? Prisma.sql`
+      SELECT (SELECT COALESCE(sum(r.good), 0) FROM stitching_receipts r WHERE r.lot_id = l.id
+        AND ${activeAtSeason("r.reversed_at", seasonId)} ${postingThrough("r", "receipt_date", seasonId)})
+        + (SELECT COALESCE(sum(rr.recovered), 0) FROM rework_resolutions rr
+          JOIN rework_items ri ON ri.id = rr.rework_id JOIN stitching_receipts r ON r.id = ri.receipt_id
+          WHERE ri.lot_id = l.id AND ${activeAtSeason("r.reversed_at", seasonId)} ${postingThrough("rr", "resolved_on", seasonId)}) AS good`
+      : Prisma.sql`SELECT (SELECT COALESCE(sum(good), 0) FROM stitching_receipts WHERE lot_id = l.id AND status = 'POSTED')
+         + (SELECT COALESCE(sum(recovered), 0) FROM rework_items WHERE lot_id = l.id AND status <> 'CANCELLED') AS good`}
   ) g ON true
   LEFT JOIN LATERAL (
-    SELECT sum(pieces) AS packed FROM packing_entries WHERE lot_id = l.id AND status = 'POSTED'
+    SELECT sum(p.pieces) AS packed FROM packing_entries p WHERE p.lot_id = l.id
+      AND ${activeAtSeason("p.reversed_at", seasonId)} ${postingThrough("p", "pack_date", seasonId)}
   ) p ON true`;
 
 /** The list's columns: keys match the frontend table, so the same URL drives list, stats and export. */
@@ -119,7 +137,7 @@ export const COST_COLUMNS: ColumnSpecs = {
   lot: { type: "text", sql: "t.haystack", sortSql: "lower(t.lot_number)" },
   status: { type: "enum", sql: "t.status", values: LOT_STATUSES },
   source: { type: "enum", sql: "t.source", values: ["CUTTING", "WASTAGE"] },
-  date: { type: "date", sql: "t.production_date" },
+  date: { type: "date", sql: "t.production_date", seasonSql: "t.season_id", carried: "t.status = 'ACTIVE'" },
   packed: { type: "number", sql: "t.packed" },
   fabric: { type: "number", sql: "t.g_fabric" },
   labour: { type: "number", sql: "t.labour" },
@@ -214,8 +232,8 @@ function summary(row: LotRow) {
   };
 }
 
-async function lotSummary(id: string) {
-  const [row] = await prisma.$queryRaw<LotRow[]>`SELECT * FROM (${LOT_ROWS}) t WHERE t.id = ${id}::uuid`;
+async function lotSummary(id: string, seasonId?: string) {
+  const [row] = await prisma.$queryRaw<LotRow[]>`SELECT * FROM (${lotRows(seasonId)}) t WHERE t.id = ${id}::uuid`;
 
   if (!row) throw errors.notFound("Lot");
 
@@ -230,7 +248,13 @@ function lotFilter(query: LotListQuery, options: { withStatus: boolean } = { wit
   const clauses = columnFilters(COST_COLUMNS, filters);
 
   if (options.withStatus && !(Array.isArray(query.status) && query.status.length > 0)) {
-    clauses.push(Prisma.sql`t.status <> 'CANCELLED'`);
+    const seasonId = typeof query.seasonId === "string" ? query.seasonId : undefined;
+    clauses.push(seasonId
+      ? Prisma.sql`(t.status <> 'CANCELLED' OR EXISTS (
+          SELECT 1 FROM wastage_entries w JOIN seasons s ON s.id = ${seasonId}::uuid AND s.status = 'CLOSED'
+          WHERE w.lot_id = t.id AND w.status = 'REVERSED' AND ${activeAtSeason("w.reversed_at", seasonId)}
+        ))`
+      : Prisma.sql`t.status <> 'CANCELLED'`);
   }
 
   if (query.search) clauses.push(Prisma.sql`t.haystack LIKE ${contains(query.search)}`);
@@ -240,11 +264,12 @@ function lotFilter(query: LotListQuery, options: { withStatus: boolean } = { wit
 
 async function list(query: LotListQuery) {
   const filter = lotFilter(query);
+  const seasonId = typeof query.seasonId === "string" ? query.seasonId : undefined;
   const order = orderBy(COST_COLUMNS, query, "(t.status = 'COMPLETED'), t.created_at DESC", "t.id");
   const [rows, [count]] = await Promise.all([
-    prisma.$queryRaw<LotRow[]>`SELECT * FROM (${LOT_ROWS}) t ${filter} ${order} ${page(query)}`,
+    prisma.$queryRaw<LotRow[]>`SELECT * FROM (${lotRows(seasonId)}) t ${filter} ${order} ${page(query)}`,
     prisma.$queryRaw<{ total: number; cost: string }[]>`
-      SELECT count(*)::int AS total, COALESCE(sum(t.total), 0)::text AS cost FROM (${LOT_ROWS}) t ${filter}`,
+      SELECT count(*)::int AS total, COALESCE(sum(t.total), 0)::text AS cost FROM (${lotRows(seasonId)}) t ${filter}`,
   ]);
 
   return { lots: rows.map(summary), total: count!.total, totalCost: money(count!.cost) };
@@ -264,6 +289,7 @@ function monthStart(today: string, back: number): string {
  */
 async function overview(query: LotListQuery) {
   const filter = lotFilter(query);
+  const seasonId = typeof query.seasonId === "string" ? query.seasonId : undefined;
   // The trend ends at the end of the date filter (a past season), else today.
   const today = typeof query.dateTo === "string" && query.dateTo < factoryToday() ? query.dateTo : factoryToday();
   const from = monthStart(today, 11);
@@ -299,9 +325,9 @@ async function overview(query: LotListQuery) {
              COALESCE(sum(t.g_accessories), 0)::text AS accessories,
              COALESCE(sum(t.g_processing), 0)::text AS processing,
              COALESCE(sum(t.g_other_direct), 0)::text AS other_direct
-      FROM (${LOT_ROWS}) t ${filter}`,
+      FROM (${lotRows(seasonId)}) t ${filter}`,
     prisma.$queryRaw<{ status: string; lots: number }[]>`
-      SELECT t.status, count(*)::int AS lots FROM (${LOT_ROWS}) t ${lotFilter(query, { withStatus: false })}
+      SELECT t.status, count(*)::int AS lots FROM (${lotRows(seasonId)}) t ${lotFilter(query, { withStatus: false })}
       GROUP BY t.status`,
     prisma.$queryRaw<({ month: string } & Record<string, string>)[]>`
       SELECT to_char(date_trunc('month', c.entry_date), 'YYYY-MM') AS month,
@@ -312,7 +338,7 @@ async function overview(query: LotListQuery) {
                ).join(", "),
              )}
       FROM lot_costs c
-      WHERE c.entry_date >= ${from}::date AND c.lot_id IN (SELECT t.id FROM (${LOT_ROWS}) t ${filter})
+      WHERE c.entry_date >= ${from}::date ${costThrough("c", seasonId)} AND c.lot_id IN (SELECT t.id FROM (${lotRows(seasonId)}) t ${filter})
       GROUP BY 1 ORDER BY 1`,
   ]);
   const t = totals!;
@@ -399,11 +425,11 @@ function sourceOf(row: LineRow): string | null {
 }
 
 /** Every cost line of a lot with where it came from, oldest first. */
-async function lines(lotId: string) {
+async function lines(lotId: string, seasonId?: string) {
   const rows = await prisma.$queryRaw<LineRow[]>`
     SELECT c.id, c.kind, c.entry_date::text AS entry_date, c.quantity::text AS quantity, c.rate::text AS rate,
            c.amount::text AS amount, c.note, c.reference, c.reversal_of,
-           EXISTS (SELECT 1 FROM lot_costs r WHERE r.reversal_of = c.id) AS reversed,
+           EXISTS (SELECT 1 FROM lot_costs r WHERE r.reversal_of = c.id ${costThrough("r", seasonId)}) AS reversed,
            u.name AS created_by, c.created_at,
            b.number AS batch_number, sr.number AS receipt_number, si.team_name AS receipt_team,
            ri.number AS rework_number, pe.number AS packing_number,
@@ -419,7 +445,7 @@ async function lines(lotId: string) {
     LEFT JOIN packing_entries pe ON pe.id = c.source_id
     LEFT JOIN rate_changes rc ON rc.id = c.source_id
     LEFT JOIN lot_costs o ON o.id = c.reversal_of
-    WHERE c.lot_id = ${lotId}::uuid
+    WHERE c.lot_id = ${lotId}::uuid ${costThrough("c", seasonId)}
     ORDER BY c.entry_date, c.seq`;
 
   return rows.map((row) => {
@@ -441,7 +467,7 @@ async function lines(lotId: string) {
       source: manual ? ("MANUAL" as const) : ("AUTO" as const),
       reversal: row.reversal_of !== null,
       reversed: row.reversed,
-      removable: manual && row.reversal_of === null && !row.reversed,
+      removable: !seasonId && manual && row.reversal_of === null && !row.reversed,
       createdBy: row.created_by,
       createdAt: row.created_at,
     };
@@ -478,7 +504,7 @@ export async function completionOf(db: Db, lotId: string) {
       (SELECT count(*) FROM stitching_issues WHERE lot_id = l.id AND status = 'POSTED' AND rate IS NULL)::int AS stitch_rates,
       (SELECT count(*) FROM packing_entries WHERE lot_id = l.id AND status = 'POSTED' AND rate IS NULL)::int AS pack_rates,
       (SELECT count(*) FROM cutting_batches b WHERE b.lot_id = l.id AND b.status = 'FINALIZED' AND b.season_pay AND b.total_accepted_pieces > 0
-         AND EXISTS (SELECT 1 FROM seasons s WHERE b.cutting_date BETWEEN s.start_date AND COALESCE(s.end_date, 'infinity'))
+         AND b.season_id IS NOT NULL
          AND NOT EXISTS (SELECT 1 FROM lot_costs c WHERE c.batch_id = b.id AND c.kind = 'CUTTING_LABOUR'
                          AND c.reversal_of IS NULL AND NOT EXISTS (SELECT 1 FROM lot_costs r WHERE r.reversal_of = c.id))
       )::int AS cutting_rates,
@@ -541,10 +567,10 @@ async function lockCostLot(tx: Prisma.TransactionClient, lotId: string) {
   return lot;
 }
 
-async function sheet(lotId: string) {
+async function sheet(lotId: string, seasonId?: string) {
   const [lot, costLines, completion] = await Promise.all([
-    lotSummary(lotId),
-    lines(lotId),
+    lotSummary(lotId, seasonId),
+    lines(lotId, seasonId),
     completionOf(prisma, lotId),
   ]);
 
@@ -759,7 +785,8 @@ export function costingRoutes(): Router {
   }) satisfies RequestHandler);
 
   router.get("/lots/:id", view, (async (req, res) => {
-    res.json({ success: true, data: await sheet(idOf(req)) });
+    const { seasonId } = z.object({ seasonId: z.uuid().optional() }).parse(req.query);
+    res.json({ success: true, data: await sheet(idOf(req), seasonId) });
   }) satisfies RequestHandler);
 
   router.post("/lots/:id/costs", view, manage, (async (req, res) => {

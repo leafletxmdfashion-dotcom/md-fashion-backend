@@ -87,7 +87,7 @@ export const fabricController = {
 
   movements: (async (req, res) => {
     const query = movementQuery(req);
-    const range = { from: query.dateFrom as string | undefined, to: query.dateTo as string | undefined };
+    const range = { from: query.dateFrom as string | undefined, to: query.dateTo as string | undefined, seasonId: query.seasonId as string | undefined };
     const [page, summary] = await Promise.all([
       fabricService.listMovements(query),
       query.fabricId ? fabricService.ledgerSummary(query.fabricId, range) : null,

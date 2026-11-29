@@ -1,4 +1,5 @@
 import { Router, type Request, type RequestHandler } from "express";
+import { z } from "zod";
 
 import { label, REWORK_STATUS_LABEL } from "../../lib/labels";
 import { allRows, day, docNumber, sendCsv } from "../../lib/csv-export";
@@ -90,7 +91,8 @@ export function stitchingRoutes(): Router {
   }) satisfies RequestHandler);
 
   router.get("/issues/:id", view, (async (req, res) => {
-    res.json({ success: true, data: { issue: await stitchingService.getIssue(idOf(req), showMoney(req)) } });
+    const { seasonId } = z.object({ seasonId: z.uuid().optional() }).parse(req.query);
+    res.json({ success: true, data: { issue: await stitchingService.getIssue(idOf(req), showMoney(req), seasonId) } });
   }) satisfies RequestHandler);
 
   router.post("/issues", requirePermission("stitching.issue"), (async (req, res) => {

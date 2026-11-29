@@ -42,7 +42,7 @@ const nameKey = (name: string) => name.toLowerCase().replace(/[^a-z0-9]+/g, "");
 
 // ── Schemas ────────────────────────────────────────────────────────────────
 
-export const createSchema = z
+const legacyCreateSchema = z
   .strictObject({
     entryDate: businessDate,
     operation: z.string().trim().min(1, "Enter the work, e.g. Full stitching.").max(60, "Keep it under 60 characters."),
@@ -90,12 +90,89 @@ export const createSchema = z
     });
   });
 
+const groupedCreateSchema = z
+  .strictObject({
+    entryDate: businessDate,
+    operation: z.string().trim().min(1).max(60),
+    teamId: z.uuid().optional(),
+    karigarId: z.uuid().optional(),
+    notes: z
+      .string()
+      .trim()
+      .max(500)
+      .nullish()
+      .transform((value) => value || null),
+    items: z
+      .array(
+        z.strictObject({
+          article: articleRef,
+          rate: ratePerPiece.nullish().transform((value) => value ?? null),
+          sizes: z
+            .array(
+              z.strictObject({
+                sizeLabel: z.string().trim().min(1).max(20),
+                quantity: z.number().int().min(1).max(1_000_000),
+              }),
+            )
+            .min(1)
+            .max(200),
+        }),
+      )
+      .min(1)
+      .max(200),
+  })
+  .superRefine((input, ctx) => {
+    if (Boolean(input.teamId) === Boolean(input.karigarId)) {
+      ctx.addIssue({ code: "custom", path: ["teamId"], message: "Choose a Jogadi team or a karigar." });
+    }
+    if (input.items.reduce((sum, item) => sum + item.sizes.length, 0) > 200) {
+      ctx.addIssue({ code: "custom", path: ["items"], message: "Add at most 200 rows." });
+    }
+  });
+
+const normalizedLegacySchema = legacyCreateSchema.transform((input) => ({
+  ...input,
+  lines: input.lines.map((line) => ({
+    ...line,
+    rate: input.rate,
+    groupIndex: null as number | null,
+    sizeIndex: null as number | null,
+  })),
+}));
+const normalizedGroupedSchema = groupedCreateSchema.transform((input) => ({
+  entryDate: input.entryDate,
+  operation: input.operation,
+  teamId: input.teamId,
+  karigarId: input.karigarId,
+  notes: input.notes,
+  lines: input.items.flatMap((item, groupIndex) =>
+    item.sizes.map((size, sizeIndex) => ({
+      ...size,
+      article: item.article,
+      rate: item.rate,
+      groupIndex,
+      sizeIndex,
+    })),
+  ),
+}));
+
+export const createSchema = z.unknown().transform((value, ctx) => {
+  const grouped = typeof value === "object" && value !== null && "items" in value;
+  const result = (grouped ? normalizedGroupedSchema : normalizedLegacySchema).safeParse(value);
+  if (!result.success) {
+    for (const issue of result.error.issues) ctx.addIssue({ code: "custom", path: issue.path, message: issue.message });
+    return z.NEVER;
+  }
+  return result.data;
+});
+
 export type CreateInput = z.infer<typeof createSchema>;
 
 const STATUSES = ["POSTED", "REVERSED"] as const;
 
 export const listSchema = z.object({
   search: z.string().trim().max(100).optional(),
+  seasonId: z.uuid().optional(),
   status: z.enum(STATUSES).optional(),
   page: z.coerce.number().int().min(1).max(100_000).default(1),
   pageSize: z.coerce.number().int().min(1).max(100).default(25),
@@ -198,6 +275,8 @@ function numberOf(text: string): number | null {
 async function list(query: z.infer<typeof listSchema>, showMoney: boolean) {
   const clauses: Prisma.Sql[] = [Prisma.sql`true`];
 
+  if (query.seasonId) clauses.push(Prisma.sql`e.season_id = ${query.seasonId}::uuid`);
+
   if (query.status) clauses.push(Prisma.sql`e.status = ${query.status}`);
 
   if (query.search) {
@@ -253,6 +332,7 @@ async function postEntry(
   input: CreateInput,
   article: { id: string; code: string; name: string },
   lines: { sizeLabel: string; quantity: number }[],
+  rate: number | null,
 ) {
   const pieces = lines.reduce((sum, line) => sum + line.quantity, 0);
   const [{ number }] = (await tx.$queryRaw<{ number: number }[]>`
@@ -302,7 +382,7 @@ async function postEntry(
     { id: lot.id, lot_number: lotNumber },
     {
       operation: input.operation,
-      rate: input.rate,
+      rate,
       issueDate: input.entryDate,
       notes: input.notes,
       teams: [
@@ -335,7 +415,8 @@ async function create(actor: AuthContext, input: CreateInput, meta: ClientMeta) 
         articles.push(await articleService.resolve(tx, actor, line.article, null, meta));
       } catch (caught) {
         if (caught instanceof AppError && caught.details?.article) {
-          throw fieldError(`lines.${index}.article`, caught.details.article[0] ?? "Choose the item.");
+          const path = line.groupIndex === null ? `lines.${index}.article` : `items.${line.groupIndex}.article`;
+          throw fieldError(path, caught.details.article[0] ?? "Choose the item.");
         }
 
         throw caught;
@@ -349,7 +430,12 @@ async function create(actor: AuthContext, input: CreateInput, meta: ClientMeta) 
     );
     const groups = new Map<
       string,
-      { article: (typeof articles)[number]; lines: { sizeLabel: string; quantity: number }[] }
+      {
+        article: (typeof articles)[number];
+        rate: number | null;
+        groupIndex: number | null;
+        lines: { sizeLabel: string; quantity: number }[];
+      }
     >();
     const seen = new Set<string>();
 
@@ -357,11 +443,21 @@ async function create(actor: AuthContext, input: CreateInput, meta: ClientMeta) 
       const article = articles[index]!;
       const key = `${article.id}|${sizes[index]!.toLowerCase()}`;
 
-      if (seen.has(key)) throw fieldError(`lines.${index}.sizeLabel`, "Listed twice.");
+      if (seen.has(key)) {
+        const path =
+          line.groupIndex === null
+            ? `lines.${index}.sizeLabel`
+            : `items.${line.groupIndex}.sizes.${line.sizeIndex}.sizeLabel`;
+        throw fieldError(path, "Listed twice.");
+      }
 
       seen.add(key);
 
-      const group = groups.get(article.id) ?? { article, lines: [] };
+      const group = groups.get(article.id) ?? { article, rate: line.rate, groupIndex: line.groupIndex, lines: [] };
+
+      if (group.groupIndex !== line.groupIndex) {
+        throw fieldError(`items.${line.groupIndex}.article`, "Already listed above. Add these sizes there.");
+      }
 
       group.lines.push({ sizeLabel: sizes[index]!, quantity: line.quantity });
       groups.set(article.id, group);
@@ -370,7 +466,7 @@ async function create(actor: AuthContext, input: CreateInput, meta: ClientMeta) 
     const ids: string[] = [];
 
     for (const group of groups.values()) {
-      ids.push(await postEntry(tx, actor, meta, input, group.article, group.lines));
+      ids.push(await postEntry(tx, actor, meta, input, group.article, group.lines, group.rate));
     }
 
     return ids;

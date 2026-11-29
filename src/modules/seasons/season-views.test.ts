@@ -101,3 +101,65 @@ describe("figures as of a past day", () => {
     expect((await polo(`asOf=${daysAgo(11)}`)).items).toEqual([]);
   });
 });
+
+describe("work carried into a season", () => {
+  it("shows each lot's unfinished work at the season's start, matching the lot report, and what is left now", async () => {
+    const { owner } = await stitchedLot();
+
+    // Everything stitchedLot posted moves back 10 days; the season then starts 5 days ago.
+    for (const [table, column] of [
+      ["fabric_inwards", "inward_date"],
+      ["fabric_movements", "movement_date"],
+      ["production_lots", "production_date"],
+      ["cutting_batches", "cutting_date"],
+      ["cutting_movements", "movement_date"],
+      ["lot_costs", "entry_date"],
+      ["stitching_issues", "issue_date"],
+      ["stitching_receipts", "receipt_date"],
+      ["karigar_ledger", "entry_date"],
+    ]) {
+      await sql(`ALTER TABLE ${table} DISABLE TRIGGER USER`);
+      await sql(`UPDATE ${table} SET ${column} = $1`, [daysAgo(10)]);
+      await sql(`ALTER TABLE ${table} ENABLE TRIGGER USER`);
+    }
+
+    const { id } = (await post(owner, "/api/v1/seasons", { name: "Garmi 2083", startDate: daysAgo(5) })).season as {
+      id: string;
+    };
+    const summary = (await owner.get(`/api/v1/seasons/${id}/summary`)).body.data;
+    const report = (await owner.get("/api/v1/reports/lot-production")).body.data.rows as Record<string, number>[];
+    const lot = report.find((row) => (row.lot as unknown) === "LOT-1")!;
+    const carried = (
+      summary.sections.carried as {
+        lot: string;
+        notIssued: number;
+        withJogadi: number;
+        inRework: number;
+        toPack: number;
+        leftNow: number;
+      }[]
+    ).find((row) => row.lot === "LOT-1")!;
+
+    expect(carried).toMatchObject({
+      notIssued: lot.unissued,
+      withJogadi: lot.withJogadi,
+      inRework: lot.inRework,
+      toPack: lot.toPack,
+    });
+    expect(carried.notIssued + carried.withJogadi + carried.inRework + carried.toPack).toBeGreaterThan(0);
+    // Nothing was done since, so all of it is still left.
+    expect(carried.leftNow).toBe(carried.notIssued + carried.withJogadi + carried.inRework + carried.toPack);
+    expect(summary.previous).toBeNull();
+    // The fabric bought before the season is its opening stock.
+    expect(summary.sections.fabric[0].opening).toBeGreaterThan(0);
+
+    // The season's lot list carries in the lot still open from before it, only when asked.
+    const lots = async (extra: string) =>
+      (await owner.get(`/api/v1/costing/lots?dateFrom=${daysAgo(5)}&dateTo=${today}${extra}`)).body.data.lots as {
+        lotNumber: string;
+      }[];
+
+    expect(await lots("")).toEqual([]);
+    expect((await lots("&carried=1")).map((row) => row.lotNumber)).toEqual(["LOT-1"]);
+  });
+});

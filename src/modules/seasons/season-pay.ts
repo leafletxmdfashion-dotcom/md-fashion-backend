@@ -80,7 +80,7 @@ export async function postSeasonLabour(tx: Tx, actor: AuthContext, batchIds: str
            r.rate::text AS rate
     FROM cutting_batches b
     JOIN production_lots l ON l.id = b.lot_id
-    LEFT JOIN seasons s ON b.cutting_date BETWEEN s.start_date AND COALESCE(s.end_date, 'infinity')
+    LEFT JOIN seasons s ON s.id = b.season_id
     LEFT JOIN season_rates r ON r.season_id = s.id AND r.article_id = l.article_id
     WHERE b.id = ANY(${batchIds}::uuid[]) AND b.status = 'FINALIZED' AND b.season_pay
     ORDER BY l.id, b.id`;
@@ -171,7 +171,7 @@ async function setRate(actor: AuthContext, seasonId: string, input: z.infer<type
     const batches = await tx.$queryRaw<{ id: string }[]>`
       SELECT b.id FROM cutting_batches b JOIN production_lots l ON l.id = b.lot_id
       WHERE l.article_id = ${input.articleId}::uuid AND b.status = 'FINALIZED' AND b.season_pay
-        AND b.cutting_date BETWEEN ${season.from}::date AND ${season.to}::date`;
+        AND b.season_id = ${season.id}::uuid`;
 
     await postSeasonLabour(
       tx,
@@ -237,7 +237,7 @@ async function liveLines(db: Db, season: SeasonDates, karigarId: string, payAtCu
     JOIN lot ON lot.lot_id = b.lot_id
     LEFT JOIN season_rates r ON r.season_id = ${season.id}::uuid AND r.article_id = l.article_id
     WHERE b.cutting_master_id = ${karigarId}::uuid AND b.status = 'FINALIZED' AND b.season_pay
-      AND b.cutting_date BETWEEN ${season.from}::date AND ${season.to}::date
+      AND b.season_id = ${season.id}::uuid
     ORDER BY l.article_name, b.cutting_date, l.lot_number`;
 
   const lines = new Map<string, StatementLine>();
@@ -285,14 +285,28 @@ const TAKEN = Prisma.sql`(e.kind IN ('PAYMENT', 'ADVANCE', 'EXPENSE') OR (e.kind
 
 /** Opening balance, and the season's own ledger entries split into money taken and other. */
 async function accounts(db: Db, season: SeasonDates, karigarId: string) {
-  const inSeason = Prisma.sql`e.entry_date BETWEEN ${season.from}::date AND ${season.to}::date AND e.source_type <> 'SEASON'`;
+  const inSeason = Prisma.sql`e.season_id = ${season.id}::uuid AND e.entry_date <= ${season.to}::date AND e.source_type <> 'SEASON'`;
+  const beforeSeason = Prisma.sql`(e.season_id IN (SELECT id FROM seasons WHERE number < (SELECT number FROM seasons WHERE id = ${season.id}::uuid))
+    OR (e.season_id IS NULL AND e.entry_date < ${season.from}::date))`;
   const [totals] = await db.$queryRaw<{ opening: string; kharcha: string; other: string }[]>`
-    SELECT COALESCE(sum(e.amount) FILTER (WHERE e.entry_date < ${season.from}::date), 0)::text AS opening,
+    SELECT COALESCE(sum(e.amount) FILTER (WHERE ${beforeSeason}), 0)::text AS opening,
            COALESCE(-sum(e.amount) FILTER (WHERE ${inSeason} AND ${TAKEN}), 0)::text AS kharcha,
            COALESCE(sum(e.amount) FILTER (WHERE ${inSeason} AND NOT ${TAKEN}), 0)::text AS other
     FROM (${ENTRIES(karigarId)}) e`;
-  const entries = await db.$queryRaw<{ id: string; date: Date; type: string; description: string; amount: string }[]>`
-    SELECT e.id, e.entry_date AS date, e.type, e.description, e.amount::text AS amount
+  const entries = await db.$queryRaw<
+    {
+      id: string;
+      date: Date;
+      type: string;
+      kind: string;
+      kind_name: string | null;
+      taken: boolean;
+      description: string;
+      amount: string;
+    }[]
+  >`
+    SELECT e.id, e.entry_date AS date, e.type, e.kind, e.kind_name, ${TAKEN} AS taken, e.description,
+           e.amount::text AS amount
     FROM (${ENTRIES(karigarId)}) e WHERE ${inSeason}
     ORDER BY e.entry_date, e.seq`;
 
@@ -300,7 +314,13 @@ async function accounts(db: Db, season: SeasonDates, karigarId: string) {
     opening: money(totals!.opening),
     kharcha: money(totals!.kharcha),
     other: money(totals!.other),
-    entries: entries.map((entry) => ({ ...entry, date: day(entry.date), amount: money(entry.amount) })),
+    // `taken` = counted in kharcha; the rest is "other". Both add up to the totals above.
+    entries: entries.map(({ kind_name, ...entry }) => ({
+      ...entry,
+      kindName: kind_name,
+      date: day(entry.date),
+      amount: money(entry.amount),
+    })),
   };
 }
 
@@ -386,7 +406,7 @@ async function masters(seasonId: string) {
     SELECT k.id FROM karigars k
     WHERE k.category = 'CUTTING_MASTER' AND (k.active OR EXISTS (
       SELECT 1 FROM cutting_batches b WHERE b.cutting_master_id = k.id AND b.season_pay
-        AND b.cutting_date BETWEEN ${season.from}::date AND ${season.to}::date))
+        AND b.season_id = ${season.id}::uuid))
     ORDER BY k.name`;
   const list = await Promise.all(people.map((person) => statement(seasonId, person.id)));
 
@@ -411,7 +431,7 @@ async function rates(seasonId: string) {
     LEFT JOIN season_rates r ON r.season_id = ${seasonId}::uuid AND r.article_id = a.id
     LEFT JOIN production_lots l ON l.article_id = a.id
     LEFT JOIN cutting_batches b ON b.lot_id = l.id AND b.status = 'FINALIZED' AND b.season_pay
-      AND b.cutting_date BETWEEN ${season.from}::date AND ${season.to}::date
+      AND b.season_id = ${season.id}::uuid
     GROUP BY a.id, r.rate
     HAVING r.rate IS NOT NULL OR sum(b.total_accepted_pieces) > 0
     ORDER BY a.name`;
@@ -432,7 +452,7 @@ export async function payCheck(db: Db, seasonId: string) {
   const season = await seasonDates(db, seasonId);
   const people = await db.$queryRaw<{ id: string; name: string }[]>`
     SELECT DISTINCT k.id, k.name FROM karigars k JOIN cutting_batches b ON b.cutting_master_id = k.id
-    WHERE b.season_pay AND b.status = 'FINALIZED' AND b.cutting_date BETWEEN ${season.from}::date AND ${season.to}::date
+    WHERE b.season_pay AND b.status = 'FINALIZED' AND b.season_id = ${season.id}::uuid
     ORDER BY k.name`;
   const result: { karigarId: string; name: string; earned: string; pending: number; missingRates: string[] }[] = [];
 

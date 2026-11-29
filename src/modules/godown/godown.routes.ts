@@ -68,6 +68,7 @@ const stockQuerySchema = z.object({
   inStock: z.enum(["true", "false"]).optional(),
   /** Stock as it stood at the end of this day (a past season's close). */
   asOf: z.iso.date().optional(),
+  seasonId: z.uuid().optional(),
   /** Start of the period the in/out summary covers. */
   from: z.iso.date().optional(),
   ...rowQueryFields(STOCK_SPECS),
@@ -81,12 +82,14 @@ async function stockRows(req: Request) {
     articleId?: string;
     inStock?: "true" | "false";
     asOf?: string;
+    seasonId?: string;
     from?: string;
   };
   const data = await godownService.stock({
     articleId: query.articleId,
     inStock: query.inStock,
     asOf: query.asOf,
+    seasonId: query.seasonId,
     from: query.from,
     page: 1,
     pageSize: EXPORT_MAX + 1,
@@ -141,6 +144,7 @@ export function godownRoutes(): Router {
 
   router.get("/stock/export", view, (async (req, res) => {
     const { matching } = await stockRows(req);
+    const historical = typeof req.query.asOf === "string";
 
     sendCsv(
       req,
@@ -156,13 +160,15 @@ export function godownRoutes(): Router {
               .map((size) => `${size.size} ${size.balance}`)
               .join(", "),
         },
-        { header: "Lots", value: (row) => row.lots },
-        { header: "Cut", value: (row) => row.cut },
-        { header: "In production", value: (row) => row.inProduction },
-        { header: "Good", value: (row) => row.good },
-        { header: "Rejected", value: (row) => row.reject },
-        { header: "To pack", value: (row) => row.toPack },
-        { header: "Packed", value: (row) => row.packed },
+        ...(!historical ? [
+          { header: "Lots", value: (row: StockItem) => row.lots },
+          { header: "Cut", value: (row: StockItem) => row.cut },
+          { header: "In production", value: (row: StockItem) => row.inProduction },
+          { header: "Good", value: (row: StockItem) => row.good },
+          { header: "Rejected", value: (row: StockItem) => row.reject },
+          { header: "To pack", value: (row: StockItem) => row.toPack },
+          { header: "Packed", value: (row: StockItem) => row.packed },
+        ] : []),
         { header: "Imported", value: (row) => row.imported },
         { header: "In", value: (row) => row.in },
         { header: "Out", value: (row) => row.out },

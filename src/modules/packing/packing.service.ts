@@ -2,6 +2,7 @@ import { prisma, Prisma, transaction } from "../../db/prisma";
 import { factoryToday } from "../../lib/business-date";
 import { AppError, ErrorCode, errors } from "../../lib/errors";
 import { columnFilters, contains, orderBy, page, where } from "../../lib/list-query";
+import { activeAtSeason, rateAtSeason } from "../../lib/season-query";
 import { recordAudit } from "../audit/audit.service";
 import { assertLotOpenForWork } from "../costing/costing";
 import { postableDate } from "../seasons/seasons";
@@ -192,6 +193,7 @@ export const packingService = {
 
   async listEntries(query: EntryListQuery, showMoney: boolean) {
     const clauses = columnFilters(ENTRY_COLUMNS, query);
+    const seasonId = typeof query.seasonId === "string" ? query.seasonId : undefined;
 
     if (query.search) {
       const pattern = contains(query.search);
@@ -206,10 +208,12 @@ export const packingService = {
 
     if (query.teamId) clauses.push(Prisma.sql`e.team_id = ${query.teamId}::uuid`);
 
-    if (query.ratePending) clauses.push(Prisma.sql`e.rate IS NULL AND e.status = 'POSTED'`);
+    if (query.ratePending) clauses.push(Prisma.sql`e.period_rate IS NULL AND e.period_status = 'POSTED'`);
 
     const filter = where(clauses);
-    const from = Prisma.sql`FROM packing_entries e JOIN production_lots l ON l.id = e.lot_id`;
+    const from = Prisma.sql`FROM (SELECT source.*, ${rateAtSeason("source", "PACKING_ENTRY", seasonId)} AS period_rate,
+        CASE WHEN ${activeAtSeason("source.reversed_at", seasonId)} THEN 'POSTED' ELSE 'REVERSED' END AS period_status
+        FROM packing_entries source) e JOIN production_lots l ON l.id = e.lot_id`;
 
     const [rows, [summary], [pending]] = await Promise.all([
       prisma.$queryRaw<
@@ -231,15 +235,18 @@ export const packingService = {
           sizes: string;
         }[]
       >`
-        SELECT e.id, e.number, e.pack_date::text AS pack_date, e.status, l.id AS lot_id, l.lot_number, l.article_name,
-               e.packer_id, e.packer_name, e.team_id, e.team_name, e.pieces, e.rate::text AS rate, e.earning::text AS earning,
+        SELECT e.id, e.number, e.pack_date::text AS pack_date,
+               CASE WHEN ${activeAtSeason("e.reversed_at", seasonId)} THEN 'POSTED' ELSE 'REVERSED' END AS status,
+               l.id AS lot_id, l.lot_number, l.article_name,
+               e.packer_id, e.packer_name, e.team_id, e.team_name, e.pieces, e.period_rate::text AS rate,
+               COALESCE(e.period_rate * e.pieces, 0)::text AS earning,
                (SELECT string_agg(pl.size_label || ' ' || pl.quantity, ' · ' ORDER BY pl.position)
                 FROM packing_lines pl WHERE pl.entry_id = e.id) AS sizes
         ${from} ${filter} ${orderBy(ENTRY_COLUMNS, query, "e.pack_date DESC", "e.number DESC")} ${page(query)}`,
       prisma.$queryRaw<{ total: number; posted: number; pieces: number; earning: string }[]>`
-        SELECT count(*)::int AS total, count(*) FILTER (WHERE e.status = 'POSTED')::int AS posted,
-               COALESCE(sum(e.pieces) FILTER (WHERE e.status = 'POSTED'), 0)::int AS pieces,
-               COALESCE(sum(e.earning) FILTER (WHERE e.status = 'POSTED'), 0)::text AS earning
+        SELECT count(*)::int AS total, count(*) FILTER (WHERE ${activeAtSeason("e.reversed_at", seasonId)})::int AS posted,
+               COALESCE(sum(e.pieces) FILTER (WHERE ${activeAtSeason("e.reversed_at", seasonId)}), 0)::int AS pieces,
+               COALESCE(sum(e.period_rate * e.pieces) FILTER (WHERE ${activeAtSeason("e.reversed_at", seasonId)}), 0)::text AS earning
         ${from} ${filter}`,
       // Whatever the filters: posted entries whose rate is still to be set.
       prisma.$queryRaw<{ count: number }[]>`
@@ -272,7 +279,8 @@ export const packingService = {
 
   /** Every packed size line: who packed which item, how many of which size, when. */
   async listLines(query: LineListQuery) {
-    const clauses = [Prisma.sql`e.status = 'POSTED'`, ...columnFilters(LINE_COLUMNS, query)];
+    const seasonId = typeof query.seasonId === "string" ? query.seasonId : undefined;
+    const clauses = [activeAtSeason("e.reversed_at", seasonId), ...columnFilters(LINE_COLUMNS, query)];
 
     if (query.search) {
       const pattern = contains(query.search);
@@ -337,8 +345,10 @@ export const packingService = {
    * Per packing team (and, for entries from before teams, per person): entries, pieces,
    * items and pay in a date range (all time by default).
    */
-  async staff(range: { dateFrom?: string | undefined; dateTo?: string | undefined }, showMoney: boolean) {
-    const clauses = [Prisma.sql`e.status = 'POSTED'`];
+  async staff(range: { dateFrom?: string | undefined; dateTo?: string | undefined; seasonId?: string | undefined }, showMoney: boolean) {
+    const clauses = [activeAtSeason("e.reversed_at", range.seasonId)];
+
+    if (range.seasonId) clauses.push(Prisma.sql`e.season_id = ${range.seasonId}::uuid`);
 
     if (range.dateFrom) clauses.push(Prisma.sql`e.pack_date >= ${range.dateFrom}::date`);
 
@@ -370,7 +380,7 @@ export const packingService = {
              count(DISTINCT e.lot_id)::int AS lots,
              string_agg(DISTINCT l.article_name, ', ') AS items,
              min(e.pack_date)::text AS first_date, max(e.pack_date)::text AS last_date,
-             sum(e.earning)::text AS earned
+             COALESCE(sum(e.pieces * (${rateAtSeason("e", "PACKING_ENTRY", range.seasonId)})), 0)::text AS earned
       FROM packing_entries e
       JOIN production_lots l ON l.id = e.lot_id
       LEFT JOIN jogadi_teams t ON t.id = e.team_id
@@ -411,7 +421,7 @@ export const packingService = {
     return row ? Number(row.rate).toFixed(2) : null;
   },
 
-  async getEntry(id: string, showMoney: boolean) {
+  async getEntry(id: string, showMoney: boolean, seasonId?: string) {
     const entry = await prisma.packingEntry.findUnique({
       where: { id },
       include: ENTRY_INCLUDE,
@@ -420,14 +430,20 @@ export const packingService = {
 
     if (!entry) throw errors.notFound("Packing entry");
 
+    const [historical] = seasonId ? await prisma.$queryRaw<{ active: boolean; rate: string | null }[]>`
+      SELECT ${activeAtSeason("e.reversed_at", seasonId)} AS active,
+             (${rateAtSeason("e", "PACKING_ENTRY", seasonId)})::text AS rate
+      FROM packing_entries e WHERE e.id = ${id}::uuid` : [];
+    const effectiveRate = historical ? historical.rate : entry.rate?.toFixed(2) ?? null;
+    const earning = historical ? new Prisma.Decimal(effectiveRate ?? 0).times(entry.pieces).toFixed(2) : entry.earning.toFixed(2);
     const members = entry.members.map((member) => ({ karigarId: member.karigarId, name: member.karigarName }));
-    const shares = showMoney && members.length > 0 ? equalShares(entry.earning.toFixed(2), members) : null;
-    const rateChanges = showMoney ? await rateHistory("PACKING_ENTRY", entry.id) : null;
+    const shares = showMoney && members.length > 0 ? equalShares(earning, members) : null;
+    const rateChanges = showMoney ? await rateHistory("PACKING_ENTRY", entry.id, seasonId) : null;
 
     return {
       id: entry.id,
       number: entry.number,
-      status: entry.status,
+      status: historical ? (historical.active ? "POSTED" : "REVERSED") : entry.status,
       date: entry.packDate.toISOString().slice(0, 10),
       lot: { id: entry.lot.id, lotNumber: entry.lot.lotNumber, articleName: entry.lot.articleName },
       packedBy: packedBy({
@@ -439,15 +455,15 @@ export const packingService = {
       /** The team as it was when packed, each with their equal share of the pay (money only). */
       members: members.map((member) => ({ ...member, earning: shares?.get(member.karigarId) ?? null })),
       pieces: entry.pieces,
-      rate: showMoney ? (entry.rate?.toFixed(2) ?? null) : null,
-      ratePending: entry.rate === null,
+      rate: showMoney && effectiveRate !== null ? new Prisma.Decimal(effectiveRate).toFixed(2) : null,
+      ratePending: effectiveRate === null,
       rateChanges,
-      earning: showMoney ? entry.earning.toFixed(2) : null,
+      earning: showMoney ? earning : null,
       notes: entry.notes,
       lines: entry.lines.map((line) => ({ sizeLabel: line.sizeLabel, quantity: line.quantity })),
       createdBy: entry.createdBy.name,
       createdAt: entry.createdAt,
-      reversal: entry.reversedAt
+      reversal: entry.reversedAt && !historical?.active
         ? { at: entry.reversedAt, by: entry.reversedBy?.name ?? null, reason: entry.reversalReason }
         : null,
     };

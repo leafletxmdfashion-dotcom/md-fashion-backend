@@ -6,6 +6,7 @@ import { factoryToday } from "../../lib/business-date";
 import { sendCsv } from "../../lib/csv-export";
 import { errors } from "../../lib/errors";
 import { CATEGORY_LABEL, label } from "../../lib/labels";
+import { activeAtSeason, billedAtSeason, rateAtSeason, throughSeason } from "../../lib/season-query";
 import { can } from "../../lib/request";
 import { requireAuth } from "../auth/auth.middleware";
 import { stockValues } from "../godown/godown.service";
@@ -33,6 +34,7 @@ interface Filters {
   from: string;
   to: string;
   lotId?: string | undefined;
+  seasonId?: string | undefined;
 }
 
 type Row = Record<string, string | number | null>;
@@ -56,8 +58,15 @@ const pad = (prefix: string, number: number) => `${prefix}-${String(number).padS
 const lotFilter = (column: string, filters: Filters) =>
   filters.lotId ? Prisma.sql`AND ${Prisma.raw(column)} = ${filters.lotId}::uuid` : Prisma.empty;
 
-const range = (column: string, filters: Filters) =>
-  Prisma.sql`${Prisma.raw(column)} BETWEEN ${filters.from}::date AND ${filters.to}::date`;
+const range = (column: string, filters: Filters) => {
+  const seasonColumn = column.includes(".") ? `${column.split(".")[0]}.season_id` : "season_id";
+  return Prisma.sql`${Prisma.raw(column)} BETWEEN ${filters.from}::date AND ${filters.to}::date
+    ${filters.seasonId ? Prisma.sql`AND ${Prisma.raw(seasonColumn)} = ${filters.seasonId}::uuid` : Prisma.empty}`;
+};
+
+const through = (alias: string, dateColumn: string, filters: Filters) => filters.seasonId
+  ? Prisma.sql`AND ${throughSeason(`${alias}.season_id`, filters.seasonId)} AND ${Prisma.raw(`${alias}.${dateColumn}`)} <= ${filters.to}::date`
+  : Prisma.empty;
 
 const num = (value: unknown) => (value === null || value === undefined ? 0 : Number(value));
 
@@ -125,10 +134,11 @@ const REPORTS: Report[] = [
         await prisma.$queryRaw<(Row & { n: number })[]>`
           SELECT i.inward_date::text AS date, i.number AS n, f.name AS fabric, i.quantity::float8 AS quantity, f.unit,
                  i.supplier, i.invoice_ref AS invoice,
-                 CASE WHEN i.bill_status = 'PENDING' THEN 'Pending' ELSE 'Received' END AS bill,
-                 i.rate::float8 AS rate, i.amount::float8 AS amount
+                 CASE WHEN ${billedAtSeason("i", filters.seasonId)} THEN 'Received' ELSE 'Pending' END AS bill,
+                 CASE WHEN ${billedAtSeason("i", filters.seasonId)} THEN i.rate END::float8 AS rate,
+                 CASE WHEN ${billedAtSeason("i", filters.seasonId)} THEN i.amount END::float8 AS amount
           FROM fabric_inwards i JOIN fabrics f ON f.id = i.fabric_id
-          WHERE i.reversed_at IS NULL AND ${range("i.inward_date", filters)}
+          WHERE ${activeAtSeason("i.reversed_at", filters.seasonId)} AND ${range("i.inward_date", filters)}
           ORDER BY i.inward_date, i.number`
       ).map(({ n, ...row }) => ({ ...row, number: pad("FI", n), unit: unitText(row.unit) })),
   },
@@ -158,9 +168,12 @@ const REPORTS: Report[] = [
           SELECT l.lot_number AS lot, l.article_name AS item, f.name AS fabric, count(*)::int AS cuttings,
                  sum(b.total_issued_kg)::float8 AS issued, sum(b.total_consumed_kg)::float8 AS consumed,
                  sum(b.total_returned_kg)::float8 AS returned, sum(b.total_wastage_kg)::float8 AS wastage,
-                 sum(b.fabric_cost)::float8 AS cost
+                 sum(${filters.seasonId ? Prisma.sql`(SELECT COALESCE(sum(c.amount), 0) FROM lot_costs c
+                   WHERE c.batch_id = b.id AND c.kind IN ('FABRIC_CONSUMED', 'FABRIC_WASTAGE')
+                     AND c.entry_date <= ${filters.to}::date AND ${throughSeason("c.season_id", filters.seasonId)})`
+                   : Prisma.sql`b.fabric_cost`})::float8 AS cost
           FROM cutting_batches b JOIN production_lots l ON l.id = b.lot_id JOIN fabrics f ON f.id = l.fabric_id
-          WHERE b.status = 'FINALIZED' AND ${range("b.cutting_date", filters)} ${lotFilter("b.lot_id", filters)}
+          WHERE b.status IN ('FINALIZED', 'REVERSED') AND ${activeAtSeason("b.reversed_at", filters.seasonId)} AND ${range("b.cutting_date", filters)} ${lotFilter("b.lot_id", filters)}
           GROUP BY l.id, f.name ORDER BY l.lot_number`
       ).map((row) => ({ ...row, wastagePct: pct(row.wastage, row.issued) })),
   },
@@ -227,7 +240,7 @@ const REPORTS: Report[] = [
       prisma.$queryRaw<Row[]>`
         SELECT l.lot_number AS lot, l.article_name AS item, o.colour_name AS colour, o.size_label AS size,
                sum(o.accepted_quantity)::int AS pieces
-        FROM cutting_outputs o JOIN cutting_batches b ON b.id = o.batch_id AND b.status = 'FINALIZED'
+        FROM cutting_outputs o JOIN cutting_batches b ON b.id = o.batch_id AND b.status IN ('FINALIZED', 'REVERSED') AND ${activeAtSeason("b.reversed_at", filters.seasonId)}
         JOIN production_lots l ON l.id = o.lot_id
         WHERE ${range("b.cutting_date", filters)} ${lotFilter("o.lot_id", filters)}
         GROUP BY l.lot_number, l.article_name, o.colour_name, o.size_label
@@ -285,9 +298,10 @@ const REPORTS: Report[] = [
       (
         await prisma.$queryRaw<Row[]>`
           WITH receipts AS (
-            SELECT r.id, r.earning, COALESCE(i.team_id, i.karigar_id) AS holder_id, i.team_name
+            SELECT r.id, COALESCE(r.good * (${rateAtSeason("i", "STITCHING_ISSUE", filters.seasonId)}), 0) AS earning,
+                   COALESCE(i.team_id, i.karigar_id) AS holder_id, i.team_name
             FROM stitching_receipts r JOIN stitching_issues i ON i.id = r.issue_id
-            WHERE r.status = 'POSTED' AND ${range("r.receipt_date", filters)} ${lotFilter("r.lot_id", filters)}
+            WHERE ${activeAtSeason("r.reversed_at", filters.seasonId)} AND ${range("r.receipt_date", filters)} ${lotFilter("r.lot_id", filters)}
           )
           SELECT max(x.team_name) AS holder, count(*)::int AS receipts,
                  sum(t.received)::int AS received, sum(t.good)::int AS good, sum(t.rework)::int AS rework,
@@ -354,7 +368,7 @@ const REPORTS: Report[] = [
         SELECT lot, size, stage, reason, sum(pieces)::int AS pieces FROM (
           SELECT l.lot_number AS lot, rl.size_label AS size, 'Stitching receipt' AS stage,
                  COALESCE(rl.reject_reason, '—') AS reason, rl.reject AS pieces
-          FROM stitching_receipt_lines rl JOIN stitching_receipts r ON r.id = rl.receipt_id AND r.status = 'POSTED'
+          FROM stitching_receipt_lines rl JOIN stitching_receipts r ON r.id = rl.receipt_id AND ${activeAtSeason("r.reversed_at", filters.seasonId)}
           JOIN production_lots l ON l.id = r.lot_id
           WHERE rl.reject > 0 AND ${range("r.receipt_date", filters)} ${lotFilter("r.lot_id", filters)}
           UNION ALL
@@ -459,7 +473,7 @@ const REPORTS: Report[] = [
       (
         await prisma.$queryRaw<(Row & { n: number })[]>`
           SELECT dispatch_date::text AS date, number AS n, party, challan, pieces
-          FROM dispatches WHERE status = 'POSTED' AND ${range("dispatch_date", filters)}
+          FROM dispatches WHERE ${activeAtSeason("reversed_at", filters.seasonId)} AND ${range("dispatch_date", filters)}
           ORDER BY dispatch_date, number`
       ).map(({ n, ...row }) => ({ ...row, number: pad("DS", n) })),
   },
@@ -569,11 +583,17 @@ const REPORTS: Report[] = [
       prisma.$queryRaw<Row[]>`
         SELECT e.entry_date::text AS date, 'WU-' || lpad(e.number::text, 4, '0') AS number, l.lot_number AS lot,
                l.article_name AS item, e.pieces,
-               (SELECT COALESCE(sum(amount), 0) FROM lot_costs WHERE lot_id = l.id)::float8 AS cost, (SELECT team_name FROM stitching_issues WHERE lot_id = l.id ORDER BY number LIMIT 1) AS team,
-               ((SELECT COALESCE(sum(good), 0) FROM stitching_receipts WHERE lot_id = l.id AND status = 'POSTED')
-                 + (SELECT COALESCE(sum(recovered), 0) FROM rework_items WHERE lot_id = l.id AND status <> 'CANCELLED'))::int AS good,
-               (SELECT COALESCE(sum(pieces), 0) FROM packing_entries WHERE lot_id = l.id AND status = 'POSTED')::int AS packed,
-               CASE WHEN e.status = 'REVERSED' THEN 'Reversed' ELSE 'Posted' END AS status
+               (SELECT COALESCE(sum(c.amount), 0) FROM lot_costs c WHERE c.lot_id = l.id ${through("c", "entry_date", filters)})::float8 AS cost,
+               (SELECT team_name FROM stitching_issues WHERE lot_id = l.id ORDER BY number LIMIT 1) AS team,
+               ((SELECT COALESCE(sum(r.good), 0) FROM stitching_receipts r WHERE r.lot_id = l.id
+                   AND ${activeAtSeason("r.reversed_at", filters.seasonId)} ${through("r", "receipt_date", filters)})
+                 + ${filters.seasonId ? Prisma.sql`(SELECT COALESCE(sum(rr.recovered), 0) FROM rework_resolutions rr
+                     JOIN rework_items ri ON ri.id = rr.rework_id JOIN stitching_receipts r ON r.id = ri.receipt_id
+                     WHERE ri.lot_id = l.id AND ${activeAtSeason("r.reversed_at", filters.seasonId)} ${through("rr", "resolved_on", filters)})`
+                   : Prisma.sql`(SELECT COALESCE(sum(recovered), 0) FROM rework_items WHERE lot_id = l.id AND status <> 'CANCELLED')`})::int AS good,
+               (SELECT COALESCE(sum(p.pieces), 0) FROM packing_entries p WHERE p.lot_id = l.id
+                 AND ${activeAtSeason("p.reversed_at", filters.seasonId)} ${through("p", "pack_date", filters)})::int AS packed,
+               CASE WHEN ${activeAtSeason("e.reversed_at", filters.seasonId)} THEN 'Posted' ELSE 'Reversed' END AS status
         FROM wastage_entries e JOIN production_lots l ON l.id = e.lot_id
         WHERE ${range("e.entry_date", filters)}
         ORDER BY e.entry_date DESC, e.number DESC`,
@@ -603,7 +623,7 @@ const REPORTS: Report[] = [
         SELECT v.import_date::text AS date, 'IM-' || lpad(v.number::text, 4, '0') AS number, v.vendor,
                v.bill_no AS bill, a.name AS item, il.size_label AS size, il.quantity AS pieces,
                il.rate::float8 AS rate, il.amount::float8 AS amount,
-               CASE WHEN v.status = 'REVERSED' THEN 'Reversed' ELSE 'Posted' END AS status
+               CASE WHEN ${activeAtSeason("v.reversed_at", filters.seasonId)} THEN 'Posted' ELSE 'Reversed' END AS status
         FROM vendor_import_lines il JOIN vendor_imports v ON v.id = il.import_id JOIN articles a ON a.id = il.article_id
         WHERE ${range("v.import_date", filters)}
         ORDER BY v.import_date DESC, v.number DESC, il.position`,
@@ -650,11 +670,13 @@ const filterSchema = z
     from: z.iso.date().optional(),
     to: z.iso.date().optional(),
     lotId: z.uuid().optional(),
+    seasonId: z.uuid().optional(),
   })
   .transform((value) => ({
     from: value.from ?? `${factoryToday().slice(0, 8)}01`,
     to: value.to ?? factoryToday(),
     lotId: value.lotId,
+    seasonId: value.seasonId,
   }))
   .refine((value) => value.from <= value.to, { message: "The start date is after the end date.", path: ["from"] });
 

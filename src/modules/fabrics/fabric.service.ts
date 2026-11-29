@@ -141,7 +141,7 @@ export const fabricService = {
     return fabricRepository.listMovements(query);
   },
 
-  ledgerSummary(fabricId: string, range: { from?: string | undefined; to?: string | undefined }) {
+  ledgerSummary(fabricId: string, range: { from?: string | undefined; to?: string | undefined; seasonId?: string | undefined }) {
     return fabricRepository.ledgerSummary(fabricId, range);
   },
 };

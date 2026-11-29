@@ -42,6 +42,27 @@ const labour = async (lotId: string) =>
   ).rows[0].amount as string;
 
 describe("cutting master season pay", () => {
+  it("keeps same-day cutting rates and payments with the season that accepted them", async () => {
+    const { owner, id, masterId, articleId, teeArticleId, lotId, fabricId, rate } = await season();
+    expect((await rate(articleId, 2)).status).toBe(200);
+    expect((await rate(teeArticleId, 3)).status).toBe(200);
+    expect((await owner.send("post", `/api/v1/seasons/${id}/end`, { payAtCut: true })).status).toBe(200);
+    const next = (await post(owner, "/api/v1/seasons", { name: "Next season", startDate: today })).season as { id: string };
+    await post(owner, "/api/v1/fabrics/inwards", { fabricName: "Jersey", unit: "KG", inwardDate: today, quantity: 100, rate: 100 });
+    const newLot = await cutLot(owner, fabricId, masterId, "Polo", "LOT-NEXT");
+    expect((await owner.send("put", `/api/v1/seasons/${next.id}/rates`, { articleId: newLot.articleId, rate: 5 })).status).toBe(200);
+    expect(await labour(lotId)).toBe("168.00");
+    expect(await labour(newLot.lotId)).toBe("420.00");
+    const oldSheet = (await owner.get(`/api/v1/seasons/${id}/cutting-pay/${masterId}`)).body.data;
+    const newSheet = (await owner.get(`/api/v1/seasons/${next.id}/cutting-pay/${masterId}`)).body.data;
+    expect(oldSheet.totals).toMatchObject({ cut: 168, earned: "420.00" });
+    expect(newSheet.totals).toMatchObject({ cut: 84, earned: "0.00" });
+    await post(owner, "/api/v1/payments/entries", { karigarId: masterId, type: "EXPENSE", amount: 25, entryDate: today });
+    const oldAccount = (await owner.get(`/api/v1/payments/people/${masterId}?from=${daysAgo(30)}&to=${today}&seasonId=${id}`)).body.data;
+    const newAccount = (await owner.get(`/api/v1/payments/people/${masterId}?from=${today}&to=${today}&seasonId=${next.id}`)).body.data;
+    expect(oldAccount.period).toMatchObject({ opening: "-500.00", change: "70.00", balance: "-430.00" });
+    expect(newAccount.period).toMatchObject({ opening: "-430.00", change: "-25.00", balance: "-455.00" });
+  });
   it("shows the sheet: per item C and S pieces, rate, amount, kharcha, opening and what remains", async () => {
     const { owner, id, masterId, articleId, teeArticleId, lotId, teeLotId, rate } = await season();
     const url = `/api/v1/seasons/${id}/cutting-pay/${masterId}`;
@@ -83,6 +104,11 @@ describe("cutting master season pay", () => {
       net: "-682.00",
     });
     expect(sheet.entries).toHaveLength(2);
+    // Each entry says whether it is kharcha; the taken ones add up to the kharcha total.
+    expect(sheet.entries.map((entry: { kind: string; taken: boolean }) => [entry.kind, entry.taken])).toEqual([
+      ["ADVANCE", true],
+      ["EXPENSE", true],
+    ]);
     // The lot cost is the season rate × pieces cut.
     expect([await labour(lotId), await labour(teeLotId)]).toEqual(["168.00", "252.00"]);
 
@@ -172,6 +198,25 @@ describe("cutting master season pay", () => {
       ["LOT-2", 84, 0, false],
     ]);
 
+    // Area by area, agreeing with the figures, and every ledger row adds up.
+    type Rows = Record<string, number>[];
+    const sum = (rows: Rows, key: string) => rows.reduce((total, row) => total + (row[key] ?? 0), 0);
+    const { sections } = live;
+
+    expect(sum(sections.cutting.byItem, "pieces")).toBe(168);
+    expect(sum(sections.cutting.byMaster, "pieces")).toBe(168);
+    expect(sum(sections.stitching, "good")).toBe(81);
+    expect(sum(sections.purchases, "quantity")).toBe(live.figures.fabricBought);
+    expect(sum(sections.fabric, "closing")).toBeCloseTo(live.figures.fabricLeft, 3);
+    expect(sum(sections.costs, "amount")).toBeCloseTo(live.figures.cost, 2);
+    expect(sections.quality.received).toBe(sum(sections.stitching, "received"));
+    for (const row of sections.fabric as Rows) {
+      expect(row.opening! + row.bought! - row.toCutting! + row.other!).toBeCloseTo(row.closing!, 3);
+    }
+    for (const row of sections.payments as Rows) {
+      expect(row.opening! + row.earned! - row.paid! + row.other!).toBeCloseTo(row.closing!, 2);
+    }
+
     await post(owner, `/api/v1/seasons/${id}/end`, { payAtCut: true }, 200);
 
     // Ended: the saved figures; both lots are still open, so they carry on into the next season.
@@ -187,6 +232,8 @@ describe("cutting master season pay", () => {
     const seen = (await store.get(`/api/v1/seasons/${id}/summary`)).body.data;
 
     expect(seen.figures).toMatchObject({ cut: 168, cost: null, cuttingPay: null, payable: null });
+    expect(seen.sections).toMatchObject({ payments: null, costs: null });
+    expect(seen.sections.purchases.every((row: { amount: unknown }) => row.amount === null)).toBe(true);
     expect((await store.get("/api/v1/seasons")).body.data.seasons[0].figures.cost).toBeNull();
     expect((await store.get(`/api/v1/seasons/${id}/close-check`)).body.data.cuttingPay[0].earned).toBeNull();
   });
