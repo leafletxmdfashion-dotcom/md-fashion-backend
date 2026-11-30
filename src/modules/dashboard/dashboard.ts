@@ -338,6 +338,70 @@ export const dashboardService = {
   },
 };
 
+/**
+ * The Reports overview reuses the dashboard's verified operational aggregates without
+ * returning dashboard-only data. Each flow and snapshot stage is masked by its own view
+ * permission because reports.view alone does not grant access to production records.
+ */
+export const reportsOverviewService = {
+  async get(permissions: ReadonlySet<Permission>, range: Range) {
+    const days = daysBetween(range.from, range.to);
+
+    if (days > MAX_DAYS) {
+      throw new AppError(400, ErrorCode.VALIDATION_ERROR, "Choose a range of a year or less.", {
+        from: ["Choose a range of a year or less."],
+      });
+    }
+
+    const can = (permission: Permission) => permissions.has(permission);
+    const visibleFlows: Record<Flow, boolean> = {
+      cut: can("production.view"),
+      good: can("stitching.view"),
+      packed: can("packing.view"),
+      dispatched: can("godown.view"),
+    };
+    const hasFlow = FLOWS.some((flow) => visibleFlows[flow]);
+    const previous = { from: shift(range.from, -days), to: shift(range.from, -1) };
+    const [currentRows, previousRows, pipeline, rejects, jogadi, packing, fabric] = await Promise.all([
+      hasFlow ? dailyFlows(range) : [],
+      hasFlow ? dailyFlows(previous) : [],
+      hasFlow ? dashboardService.pipeline() : null,
+      can("stitching.view") ? dashboardService.rejects(range) : null,
+      can("stitching.view") ? dashboardService.jogadiOutput(range) : null,
+      can("packing.view") ? dashboardService.packingOutput(range) : null,
+      can("fabric.view") ? dashboardService.fabric(range, false) : null,
+    ]);
+    const visibleRows = (rows: { day: string; flow: Flow; pieces: number }[]) => rows.filter((row) => visibleFlows[row.flow]);
+    const current = visibleRows(currentRows);
+    const before = visibleRows(previousRows);
+    const canPipeline = can("production.view") || can("stitching.view") || can("packing.view") || can("godown.view");
+
+    return {
+      range: { ...range, days, bucket: days > 45 ? ("week" as const) : ("day" as const), previous },
+      flow: hasFlow
+        ? {
+            visible: FLOWS.filter((flow) => visibleFlows[flow]),
+            totals: totals(current),
+            previous: totals(before),
+            series: toSeries(current, range, days > 45),
+          }
+        : null,
+      pipeline: canPipeline && pipeline
+        ? {
+            toIssue: can("production.view") ? pipeline.toIssue : null,
+            withTeams: can("stitching.view") ? pipeline.withTeams : null,
+            inRework: can("stitching.view") ? pipeline.inRework : null,
+            toPack: can("packing.view") ? pipeline.toPack : null,
+            inGodown: can("godown.view") ? pipeline.inGodown : null,
+          }
+        : null,
+      rejects,
+      teams: jogadi || packing ? { jogadi, packing } : null,
+      fabric,
+    };
+  },
+};
+
 export function dashboardRoutes(): Router {
   const router = Router();
 

@@ -12,6 +12,42 @@ interface ReportData {
 }
 
 describe("reports", () => {
+  it("returns accurate, permission-scoped overview aggregates for charts", async () => {
+    const { owner } = await stitchedLot();
+    const overview = await owner.get(`/api/v1/reports/overview?from=${today}&to=${today}`);
+
+    expect(overview.status).toBe(200);
+    expect(overview.body.data.flow.visible).toEqual(["cut", "good", "packed", "dispatched"]);
+    expect(overview.body.data.flow.totals).toEqual({ cut: 84, good: 81, packed: 0, dispatched: 0 });
+    expect(overview.body.data.rejects).toEqual({ rejected: 1, sentToRework: 2 });
+
+    for (const flow of overview.body.data.flow.visible as string[]) {
+      const seriesTotal = overview.body.data.flow.series.reduce(
+        (sum: number, point: Record<string, number>) => sum + point[flow]!,
+        0,
+      );
+
+      expect(seriesTotal, `${flow} series matches its period total`).toBe(overview.body.data.flow.totals[flow]);
+    }
+
+    // The overview deliberately returns no dashboard payment, cost, or audit sections.
+    expect(overview.body.data).not.toHaveProperty("costs");
+    expect(overview.body.data).not.toHaveProperty("payments");
+    expect(overview.body.data).not.toHaveProperty("recent");
+    expect(overview.body.data).not.toHaveProperty("items");
+    expect(overview.body.data).not.toHaveProperty("waiting");
+
+    await createUser({ email: "overview-packer@garment.test", role: "PACKING_STAFF" });
+
+    const packer = await loggedInClient("overview-packer@garment.test");
+    const limited = (await packer.get(`/api/v1/reports/overview?from=${today}&to=${today}`)).body.data;
+
+    expect(limited.flow.visible).toEqual(["good", "packed"]);
+    expect(limited.pipeline).toMatchObject({ toIssue: null, inGodown: null });
+    expect(limited).not.toHaveProperty("payments");
+    expect(limited).not.toHaveProperty("costs");
+  });
+
   it("runs every report and agrees with the screens", async () => {
     const { owner, lotId } = await stitchedLot();
     const packer = await karigar(owner, "Puja", "PACKING_STAFF");

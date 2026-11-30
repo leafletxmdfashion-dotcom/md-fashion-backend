@@ -7,7 +7,8 @@ import { sendCsv } from "../../lib/csv-export";
 import { errors } from "../../lib/errors";
 import { CATEGORY_LABEL, label } from "../../lib/labels";
 import { activeAtSeason, billedAtSeason, rateAtSeason, throughSeason } from "../../lib/season-query";
-import { can } from "../../lib/request";
+import { actorOf, can } from "../../lib/request";
+import { dashboardQuerySchema, reportsOverviewService } from "../dashboard/dashboard";
 import { requireAuth } from "../auth/auth.middleware";
 import { stockValues } from "../godown/godown.service";
 import { reconcile } from "./reconciliation";
@@ -727,6 +728,19 @@ export function reportRoutes(): Router {
   // The reports this person may open, grouped as the page lists them.
   router.get("/", ((req, res) => {
     res.json({ success: true, data: { reports: REPORTS.filter((report) => can(req, report.permission)).map(meta) } });
+  }) satisfies RequestHandler);
+
+  // The overview uses the same permission-aware operational aggregates as the dashboard,
+  // but exposes only the report-facing fields and does not require dashboard.view.
+  router.get("/overview", (async (req, res) => {
+    const today = factoryToday();
+    const query = dashboardQuerySchema.parse({
+      from: typeof req.query.from === "string" ? req.query.from : `${today.slice(0, 7)}-01`,
+      to: typeof req.query.to === "string" ? req.query.to : today,
+      seasonId: typeof req.query.seasonId === "string" ? req.query.seasonId : undefined,
+    });
+
+    res.json({ success: true, data: await reportsOverviewService.get(actorOf(req).user.permissions, query) });
   }) satisfies RequestHandler);
 
   router.get("/:key", (async (req, res) => {
