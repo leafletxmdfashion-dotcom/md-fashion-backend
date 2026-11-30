@@ -5,7 +5,6 @@ import { z } from "zod";
 import { allRows, docNumber, sendCsv } from "../../lib/csv-export";
 import { actorOf, can, clientMeta } from "../../lib/request";
 import { queryRows, rowQueryFields, type RowQuery, type RowSpecs } from "../../lib/row-query";
-import { heldForApproval } from "../approvals/approvals";
 import { requireAuth } from "../auth/auth.middleware";
 import { requirePermission } from "../permissions/permission.middleware";
 import {
@@ -82,8 +81,9 @@ async function packerRows(req: Request) {
   const query = z.object({ ...staffQuerySchema.shape, ...rowQueryFields(specs) }).parse(req.query) as RowQuery & {
     dateFrom?: string;
     dateTo?: string;
+    seasonId?: string;
   };
-  const { staff } = await packingService.staff({ dateFrom: query.dateFrom, dateTo: query.dateTo }, money);
+  const { staff } = await packingService.staff({ dateFrom: query.dateFrom, dateTo: query.dateTo, seasonId: query.seasonId }, money);
   return { ...queryRows(staff, specs, query, packerHaystack), money };
 }
 
@@ -176,7 +176,8 @@ export function packingRoutes(): Router {
   }) satisfies RequestHandler);
 
   router.get("/entries/:id", view, (async (req, res) => {
-    res.json({ success: true, data: { entry: await packingService.getEntry(idOf(req), showMoney(req)) } });
+    const { seasonId } = z.object({ seasonId: z.uuid().optional() }).parse(req.query);
+    res.json({ success: true, data: { entry: await packingService.getEntry(idOf(req), showMoney(req), seasonId) } });
   }) satisfies RequestHandler);
 
   router.get("/lines", view, (async (req, res) => {
@@ -274,7 +275,6 @@ export function packingRoutes(): Router {
   router.post("/entries/:id/reverse", manage, (async (req, res) => {
     const { reason } = reverseSchema.parse(req.body);
 
-    if (await heldForApproval(req, res, { type: "PACKING_REVERSAL", targetId: idOf(req), payload: { reason } })) return;
 
     const entry = await packingService.reverse(actorOf(req), idOf(req), reason, clientMeta(req));
 

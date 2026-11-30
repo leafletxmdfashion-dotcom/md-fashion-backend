@@ -32,7 +32,7 @@ const listedReason = z
   );
 
 export const ISSUE_COLUMNS: ColumnSpecs = {
-  date: { type: "date", sql: "i.issue_date" },
+  date: { type: "date", sql: "i.issue_date", seasonSql: "i.season_id", carried: "i.period_status <> 'REVERSED' AND t.issued > t.received" },
   number: { type: "number", sql: "i.number" },
   lot: { type: "text", sql: "lp.search_text", sortSql: "lp.lot_key" },
   team: { type: "text", sql: "lower(i.team_name)", sortSql: "i.team_name" },
@@ -41,14 +41,14 @@ export const ISSUE_COLUMNS: ColumnSpecs = {
   wip: { type: "number", sql: "(t.issued - t.received)" },
   status: {
     type: "enum",
-    sql: "CASE WHEN i.status = 'REVERSED' THEN 'reversed' WHEN t.issued > t.received THEN 'open' ELSE 'done' END",
+    sql: "CASE WHEN i.period_status = 'REVERSED' THEN 'reversed' WHEN t.issued > t.received THEN 'open' ELSE 'done' END",
     values: ["open", "done", "reversed"],
   },
 };
 
 export const REWORK_COLUMNS: ColumnSpecs = {
   number: { type: "number", sql: "r.number" },
-  date: { type: "date", sql: "r.created_at::date" },
+  date: { type: "date", sql: "r.created_at::date", seasonSql: "(SELECT season_id FROM stitching_receipts WHERE id = r.receipt_id)" },
   lot: { type: "text", sql: "lp.search_text", sortSql: "lp.lot_key" },
   team: { type: "text", sql: "lower(i.team_name)", sortSql: "i.team_name" },
   pending: { type: "number", sql: "(r.quantity - r.recovered - r.failed)" },
@@ -60,7 +60,7 @@ export const REWORK_COLUMNS: ColumnSpecs = {
 };
 
 export const REJECT_COLUMNS: ColumnSpecs = {
-  date: { type: "date", sql: "x.date" },
+  date: { type: "date", sql: "x.date", seasonSql: "x.season_id" },
   lot: { type: "text", sql: "lower(x.lot_number || ' ' || x.article_name)", sortSql: "x.lot_number" },
   reason: { type: "text", sql: "lower(x.reason)", sortSql: "x.reason" },
   quantity: { type: "number", sql: "x.quantity" },

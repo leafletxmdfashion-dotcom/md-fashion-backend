@@ -89,7 +89,12 @@ describe("price & cost access", () => {
 
     // A packing entry, so packing is swept with money in it.
     const packer = (
-      await post(owner, "/api/v1/karigars", { name: "Puja", category: "PACKING_STAFF", payMode: "PER_PIECE", payRate: 2 })
+      await post(owner, "/api/v1/karigars", {
+        name: "Puja",
+        category: "PACKING_STAFF",
+        payMode: "PER_PIECE",
+        payRate: 2,
+      })
     ).karigar.id as string;
     const entry = (
       await post(owner, "/api/v1/packing/entries", {
@@ -152,6 +157,22 @@ describe("price & cost access", () => {
     }
 
     expect(swept.length).toBeGreaterThan(30);
+
+    // A past season's figures ("as of" its last day) are money too.
+    for (const path of [
+      "/fabrics?asOf=2026-01-01",
+      "/godown/stock?asOf=2026-01-01",
+      "/costing/overview?dateTo=2026-01-01",
+    ]) {
+      const res = await admin.get(`/api/v1${path}`);
+
+      if (res.status === 403) continue;
+
+      expect(res.status, path).toBe(200);
+
+      for (const at of moneyIn(res.body.data)) leaks.push(`${path} → ${at}`);
+    }
+
     expect(leaks.filter((leak) => !PAYMENTS_RIGHT.test(leak))).toEqual([]);
 
     // The owner sees the same screens with their money.

@@ -5,7 +5,7 @@ import { columnQueryFields, type ColumnQuery, type ColumnSpecs } from "../../lib
 import { ratePerPiece } from "../stitching/stitching.schema";
 
 export const ENTRY_COLUMNS: ColumnSpecs = {
-  date: { type: "date", sql: "e.pack_date" },
+  date: { type: "date", sql: "e.pack_date", seasonSql: "e.season_id" },
   number: { type: "number", sql: "e.number" },
   lot: { type: "text", sql: "l.search_text", sortSql: "l.lot_key" },
   packer: {
@@ -14,11 +14,11 @@ export const ENTRY_COLUMNS: ColumnSpecs = {
     sortSql: "COALESCE(e.team_name, e.packer_name)",
   },
   pieces: { type: "number", sql: "e.pieces" },
-  status: { type: "enum", sql: "e.status", values: ["POSTED", "REVERSED"] },
+  status: { type: "enum", sql: "e.period_status", values: ["POSTED", "REVERSED"] },
 };
 
 export const LINE_COLUMNS: ColumnSpecs = {
-  date: { type: "date", sql: "e.pack_date" },
+  date: { type: "date", sql: "e.pack_date", seasonSql: "e.season_id" },
   packer: {
     type: "text",
     sql: "lower(COALESCE(e.team_name, e.packer_name))",
@@ -101,6 +101,7 @@ export const lineListQuerySchema = z.object({ ...listPage, ...columnQueryFields(
 export const staffQuerySchema = z.object({
   dateFrom: z.iso.date().optional(),
   dateTo: z.iso.date().optional(),
+  seasonId: z.uuid().optional(),
 });
 
 export const lastRateQuerySchema = z.object({ lotId: z.uuid(), teamId: z.uuid().optional() });

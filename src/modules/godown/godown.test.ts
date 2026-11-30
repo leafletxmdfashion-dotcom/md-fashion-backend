@@ -56,7 +56,7 @@ describe("godown stock", () => {
 
     expect(data.items).toHaveLength(1);
     expect(data.items[0]!.article.name).toBe("Polo");
-    expect(data.items[0]!.sizes).toEqual([
+    expect(data.items[0]!.sizes).toMatchObject([
       { size: "S", in: 20, out: 0, balance: 20 },
       { size: "M", in: 40, out: 0, balance: 40 },
       { size: "L", in: 21, out: 0, balance: 21 },
@@ -126,7 +126,7 @@ describe("adjustment", () => {
 
     const m = (await stockOf(owner)).items[0]!.sizes.find((size) => size.size === "M");
 
-    expect(m).toEqual({ size: "M", in: 41, out: 2, balance: 39 });
+    expect(m).toMatchObject({ size: "M", in: 41, out: 2, balance: 39 });
 
     const moves = (await owner.get("/api/v1/godown/movements?type=ADJUST_IN,ADJUST_OUT")).body.data;
 
@@ -189,7 +189,14 @@ describe("finished goods", () => {
       dispatched: 1,
       balance: 80,
     });
-    expect(stock.totals).toEqual({ inProduction: 2, toPack: 0, packed: 81, dispatched: 1, balance: 80 });
+    expect(stock.totals).toMatchObject({
+      inProduction: 2,
+      toPack: 0,
+      packed: 81,
+      imported: 0,
+      dispatched: 1,
+      balance: 80,
+    });
   });
 });
 

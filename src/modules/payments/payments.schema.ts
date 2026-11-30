@@ -35,7 +35,7 @@ export const LABEL: Record<string, string> = {
 export const KINDS = ["EARNING", "PAYMENT", "ADVANCE", "EXPENSE", "CREDIT", "RECOVERY", "OTHER"] as const;
 
 export const LEDGER_COLUMNS: ColumnSpecs = {
-  date: { type: "date", sql: "x.entry_date" },
+  date: { type: "date", sql: "x.entry_date", seasonSql: "x.season_id" },
   kind: { type: "enum", sql: "x.kind", values: KINDS },
   amount: { type: "number", sql: "x.amount" },
   person: { type: "text", sql: "k.search_text", sortSql: "k.name" },
@@ -125,6 +125,11 @@ export const peopleQuerySchema = z.object({
   ...listPage,
   balance: z.enum(["owed", "owing", "settled"]).optional(),
   active: z.enum(["true", "false"]).optional(),
+  /** Balances as they stood at the end of this day (a past season's close). */
+  asOf: z.iso.date().optional(),
+  /** Start of the period the summary figures cover (default: the month of asOf, or this month). */
+  from: z.iso.date().optional(),
+  seasonId: z.uuid().optional(),
   ...columnQueryFields(PEOPLE_COLUMNS),
 });
 
@@ -135,3 +140,9 @@ export type EntryInput = z.infer<typeof entrySchema>;
 export type LedgerQuery = z.infer<typeof ledgerQuerySchema> & ColumnQuery;
 
 export type PeopleQuery = z.infer<typeof peopleQuerySchema> & ColumnQuery;
+
+/** A person's account over a period (a season's dates): both ends, or neither. */
+export const personQuerySchema = z
+  .object({ from: z.iso.date().optional(), to: z.iso.date().optional(), seasonId: z.uuid().optional() })
+  .refine((query) => Boolean(query.from) === Boolean(query.to), { message: "Give both from and to, or neither." })
+  .refine((query) => !query.from || !query.to || query.from <= query.to, { message: "from must be on or before to." });

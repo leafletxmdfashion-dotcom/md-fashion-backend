@@ -101,9 +101,12 @@ export async function postRateDifference(tx: Tx, actor: AuthContext, change: Rat
 }
 
 /** Every rate set or change on an issue or packing entry, oldest first (money: costing.view only). */
-export async function rateHistory(sourceType: RateDifference["sourceType"], sourceId: string) {
+export async function rateHistory(sourceType: RateDifference["sourceType"], sourceId: string, seasonId?: string) {
+  const visible = seasonId ? await prisma.$queryRaw<{ id: string }[]>`
+    SELECT id FROM rate_changes WHERE source_type = ${sourceType} AND source_id = ${sourceId}::uuid
+      AND created_at <= COALESCE((SELECT closed_at FROM seasons WHERE id = ${seasonId}::uuid), 'infinity'::timestamptz)` : null;
   const rows = await prisma.rateChange.findMany({
-    where: { sourceType, sourceId },
+    where: { sourceType, sourceId, ...(visible ? { id: { in: visible.map((row) => row.id) } } : {}) },
     orderBy: { number: "asc" },
     include: { createdBy: { select: { name: true } } },
   });

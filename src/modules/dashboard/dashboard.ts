@@ -1,7 +1,8 @@
 import { Router, type RequestHandler } from "express";
 import { z } from "zod";
 
-import { prisma } from "../../db/prisma";
+import { prisma, Prisma } from "../../db/prisma";
+import { activeAtSeason, billedAtSeason, throughSeason } from "../../lib/season-query";
 import { factoryToday } from "../../lib/business-date";
 import { AppError, ErrorCode } from "../../lib/errors";
 import { actorOf } from "../../lib/request";
@@ -22,10 +23,13 @@ const MAX_DAYS = 366;
 const DAY = 86_400_000;
 
 export const dashboardQuerySchema = z
-  .object({ from: z.iso.date(), to: z.iso.date() })
+  .object({ from: z.iso.date(), to: z.iso.date(), seasonId: z.uuid().optional() })
   .refine((range) => range.from <= range.to, { message: "The start must be on or before the end.", path: ["from"] });
 
-type Range = { from: string; to: string };
+type Range = { from: string; to: string; seasonId?: string | undefined };
+
+const inSeason = (column: string, range: Range) => range.seasonId
+  ? Prisma.sql`AND ${Prisma.raw(column)} = ${range.seasonId}::uuid` : Prisma.empty;
 
 const daysBetween = (from: string, to: string) => Math.round((Date.parse(to) - Date.parse(from)) / DAY) + 1;
 
@@ -44,19 +48,19 @@ type Flow = (typeof FLOWS)[number];
 function dailyFlows(range: Range) {
   return prisma.$queryRaw<{ day: string; flow: Flow; pieces: number }[]>`
     SELECT b.cutting_date::text AS day, 'cut' AS flow, sum(b.total_accepted_pieces)::int AS pieces
-      FROM cutting_batches b WHERE b.status = 'FINALIZED' AND b.cutting_date BETWEEN ${range.from}::date AND ${range.to}::date
+      FROM cutting_batches b WHERE b.status IN ('FINALIZED', 'REVERSED') AND ${activeAtSeason("b.reversed_at", range.seasonId)} AND b.cutting_date BETWEEN ${range.from}::date AND ${range.to}::date ${inSeason("b.season_id", range)}
       GROUP BY 1
     UNION ALL
     SELECT r.receipt_date::text, 'good', sum(r.good)::int
-      FROM stitching_receipts r WHERE r.status = 'POSTED' AND r.receipt_date BETWEEN ${range.from}::date AND ${range.to}::date
+      FROM stitching_receipts r WHERE ${activeAtSeason("r.reversed_at", range.seasonId)} AND r.receipt_date BETWEEN ${range.from}::date AND ${range.to}::date ${inSeason("r.season_id", range)}
       GROUP BY 1
     UNION ALL
     SELECT rr.resolved_on::text, 'good', sum(rr.recovered)::int
-      FROM rework_resolutions rr WHERE rr.recovered > 0 AND rr.resolved_on BETWEEN ${range.from}::date AND ${range.to}::date
+      FROM rework_resolutions rr WHERE rr.recovered > 0 AND rr.resolved_on BETWEEN ${range.from}::date AND ${range.to}::date ${inSeason("rr.season_id", range)}
       GROUP BY 1
     UNION ALL
     SELECT e.pack_date::text, 'packed', sum(e.pieces)::int
-      FROM packing_entries e WHERE e.status = 'POSTED' AND e.pack_date BETWEEN ${range.from}::date AND ${range.to}::date
+      FROM packing_entries e WHERE ${activeAtSeason("e.reversed_at", range.seasonId)} AND e.pack_date BETWEEN ${range.from}::date AND ${range.to}::date ${inSeason("e.season_id", range)}
       GROUP BY 1
     UNION ALL
     SELECT m.movement_date::text, 'dispatched',
@@ -64,6 +68,7 @@ function dailyFlows(range: Range) {
              - COALESCE(sum(m.qty_in) FILTER (WHERE m.type = 'DISPATCH_REVERSAL'), 0))::int
       FROM godown_movements m WHERE m.type IN ('DISPATCH', 'DISPATCH_REVERSAL')
         AND m.movement_date BETWEEN ${range.from}::date AND ${range.to}::date
+        ${inSeason("m.season_id", range)}
       GROUP BY 1`;
 }
 
@@ -169,8 +174,8 @@ export const dashboardService = {
   async rejects(range: Range) {
     const [row] = await prisma.$queryRaw<{ rejected: number; rework: number }[]>`
       SELECT COALESCE(sum(rl.reject), 0)::int AS rejected, COALESCE(sum(rl.rework), 0)::int AS rework
-      FROM stitching_receipt_lines rl JOIN stitching_receipts r ON r.id = rl.receipt_id AND r.status = 'POSTED'
-      WHERE r.receipt_date BETWEEN ${range.from}::date AND ${range.to}::date`;
+      FROM stitching_receipt_lines rl JOIN stitching_receipts r ON r.id = rl.receipt_id AND ${activeAtSeason("r.reversed_at", range.seasonId)}
+      WHERE r.receipt_date BETWEEN ${range.from}::date AND ${range.to}::date ${inSeason("r.season_id", range)}`;
 
     return { rejected: row!.rejected, sentToRework: row!.rework };
   },
@@ -213,7 +218,7 @@ export const dashboardService = {
     return prisma.$queryRaw<{ id: string; name: string; pieces: number }[]>`
       SELECT COALESCE(i.team_id, i.karigar_id) AS id, max(i.team_name) AS name, sum(r.good)::int AS pieces
       FROM stitching_receipts r JOIN stitching_issues i ON i.id = r.issue_id
-      WHERE r.status = 'POSTED' AND r.receipt_date BETWEEN ${range.from}::date AND ${range.to}::date
+      WHERE ${activeAtSeason("r.reversed_at", range.seasonId)} AND r.receipt_date BETWEEN ${range.from}::date AND ${range.to}::date ${inSeason("r.season_id", range)}
       GROUP BY 1 HAVING sum(r.good) > 0 ORDER BY 3 DESC, 2 LIMIT 6`;
   },
 
@@ -223,7 +228,7 @@ export const dashboardService = {
       SELECT COALESCE(e.team_id, e.packer_id) AS id, max(COALESCE(e.team_name, e.packer_name)) AS name,
              sum(e.pieces)::int AS pieces
       FROM packing_entries e
-      WHERE e.status = 'POSTED' AND e.pack_date BETWEEN ${range.from}::date AND ${range.to}::date
+      WHERE ${activeAtSeason("e.reversed_at", range.seasonId)} AND e.pack_date BETWEEN ${range.from}::date AND ${range.to}::date ${inSeason("e.season_id", range)}
       GROUP BY 1 ORDER BY 3 DESC, 2 LIMIT 6`;
   },
 
@@ -233,7 +238,7 @@ export const dashboardService = {
       prisma.$queryRaw<{ id: string; name: string; pieces: number }[]>`
         SELECT l.article_id AS id, max(l.article_name) AS name, sum(e.pieces)::int AS pieces
         FROM packing_entries e JOIN production_lots l ON l.id = e.lot_id
-        WHERE e.status = 'POSTED' AND e.pack_date BETWEEN ${range.from}::date AND ${range.to}::date
+        WHERE ${activeAtSeason("e.reversed_at", range.seasonId)} AND e.pack_date BETWEEN ${range.from}::date AND ${range.to}::date ${inSeason("e.season_id", range)}
         GROUP BY 1 ORDER BY 3 DESC, 2 LIMIT 6`,
       prisma.$queryRaw<{ id: string; name: string; pieces: number }[]>`
         SELECT a.id, a.name, sum(s.balance)::int AS pieces
@@ -254,10 +259,10 @@ export const dashboardService = {
         ORDER BY COALESCE(s.balance, 0) / f.low_stock_threshold, f.name LIMIT 8`,
       prisma.$queryRaw<{ purchases: number; amount: string }[]>`
         SELECT
-          (SELECT count(*)::int FROM fabric_inwards WHERE reversed_at IS NULL
-             AND inward_date BETWEEN ${range.from}::date AND ${range.to}::date) AS purchases,
-          (SELECT COALESCE(sum(amount), 0)::text FROM fabric_inwards WHERE reversed_at IS NULL
-             AND inward_date BETWEEN ${range.from}::date AND ${range.to}::date) AS amount`,
+          (SELECT count(*)::int FROM fabric_inwards WHERE ${activeAtSeason("reversed_at", range.seasonId)}
+             AND inward_date BETWEEN ${range.from}::date AND ${range.to}::date ${inSeason("season_id", range)}) AS purchases,
+          (SELECT COALESCE(sum(i.amount) FILTER (WHERE ${billedAtSeason("i", range.seasonId)}), 0)::text FROM fabric_inwards i WHERE ${activeAtSeason("i.reversed_at", range.seasonId)}
+             AND inward_date BETWEEN ${range.from}::date AND ${range.to}::date ${inSeason("season_id", range)}) AS amount`,
     ]);
 
     return {
@@ -277,7 +282,7 @@ export const dashboardService = {
   async costs(range: Range, previous: Range) {
     const rows = await prisma.$queryRaw<{ kind: string; now: string; before: string }[]>`
       SELECT kind,
-             COALESCE(sum(amount) FILTER (WHERE entry_date BETWEEN ${range.from}::date AND ${range.to}::date), 0)::text AS now,
+             COALESCE(sum(amount) FILTER (WHERE entry_date BETWEEN ${range.from}::date AND ${range.to}::date ${inSeason("season_id", range)}), 0)::text AS now,
              COALESCE(sum(amount) FILTER (WHERE entry_date BETWEEN ${previous.from}::date AND ${previous.to}::date), 0)::text AS before
       FROM lot_costs WHERE entry_date BETWEEN ${previous.from}::date AND ${range.to}::date
       GROUP BY kind`;
@@ -293,12 +298,13 @@ export const dashboardService = {
   /** What the factory owes its people and is owed back, and what was paid in the range. */
   async payments(range: Range) {
     const [row] = await prisma.$queryRaw<{ payable: string; receivable: string; paid: string; people: number }[]>`
-      WITH b AS (SELECT karigar_id, sum(amount) AS balance FROM karigar_ledger GROUP BY 1)
+      WITH b AS (SELECT karigar_id, sum(amount) AS balance FROM karigar_ledger
+        ${range.seasonId ? Prisma.sql`WHERE entry_date <= ${range.to}::date AND ${throughSeason("season_id", range.seasonId)}` : Prisma.empty} GROUP BY 1)
       SELECT COALESCE(sum(balance) FILTER (WHERE balance > 0), 0)::text AS payable,
              COALESCE(-sum(balance) FILTER (WHERE balance < 0), 0)::text AS receivable,
              count(*) FILTER (WHERE balance > 0)::int AS people,
              (SELECT COALESCE(-sum(amount), 0)::text FROM karigar_ledger
-               WHERE type = 'PAYMENT' AND entry_date BETWEEN ${range.from}::date AND ${range.to}::date) AS paid
+               WHERE type = 'PAYMENT' AND entry_date BETWEEN ${range.from}::date AND ${range.to}::date ${inSeason("season_id", range)}) AS paid
       FROM b`;
 
     return {
@@ -332,6 +338,70 @@ export const dashboardService = {
   },
 };
 
+/**
+ * The Reports overview reuses the dashboard's verified operational aggregates without
+ * returning dashboard-only data. Each flow and snapshot stage is masked by its own view
+ * permission because reports.view alone does not grant access to production records.
+ */
+export const reportsOverviewService = {
+  async get(permissions: ReadonlySet<Permission>, range: Range) {
+    const days = daysBetween(range.from, range.to);
+
+    if (days > MAX_DAYS) {
+      throw new AppError(400, ErrorCode.VALIDATION_ERROR, "Choose a range of a year or less.", {
+        from: ["Choose a range of a year or less."],
+      });
+    }
+
+    const can = (permission: Permission) => permissions.has(permission);
+    const visibleFlows: Record<Flow, boolean> = {
+      cut: can("production.view"),
+      good: can("stitching.view"),
+      packed: can("packing.view"),
+      dispatched: can("godown.view"),
+    };
+    const hasFlow = FLOWS.some((flow) => visibleFlows[flow]);
+    const previous = { from: shift(range.from, -days), to: shift(range.from, -1) };
+    const [currentRows, previousRows, pipeline, rejects, jogadi, packing, fabric] = await Promise.all([
+      hasFlow ? dailyFlows(range) : [],
+      hasFlow ? dailyFlows(previous) : [],
+      hasFlow ? dashboardService.pipeline() : null,
+      can("stitching.view") ? dashboardService.rejects(range) : null,
+      can("stitching.view") ? dashboardService.jogadiOutput(range) : null,
+      can("packing.view") ? dashboardService.packingOutput(range) : null,
+      can("fabric.view") ? dashboardService.fabric(range, false) : null,
+    ]);
+    const visibleRows = (rows: { day: string; flow: Flow; pieces: number }[]) => rows.filter((row) => visibleFlows[row.flow]);
+    const current = visibleRows(currentRows);
+    const before = visibleRows(previousRows);
+    const canPipeline = can("production.view") || can("stitching.view") || can("packing.view") || can("godown.view");
+
+    return {
+      range: { ...range, days, bucket: days > 45 ? ("week" as const) : ("day" as const), previous },
+      flow: hasFlow
+        ? {
+            visible: FLOWS.filter((flow) => visibleFlows[flow]),
+            totals: totals(current),
+            previous: totals(before),
+            series: toSeries(current, range, days > 45),
+          }
+        : null,
+      pipeline: canPipeline && pipeline
+        ? {
+            toIssue: can("production.view") ? pipeline.toIssue : null,
+            withTeams: can("stitching.view") ? pipeline.withTeams : null,
+            inRework: can("stitching.view") ? pipeline.inRework : null,
+            toPack: can("packing.view") ? pipeline.toPack : null,
+            inGodown: can("godown.view") ? pipeline.inGodown : null,
+          }
+        : null,
+      rejects,
+      teams: jogadi || packing ? { jogadi, packing } : null,
+      fabric,
+    };
+  },
+};
+
 export function dashboardRoutes(): Router {
   const router = Router();
 
@@ -342,6 +412,7 @@ export function dashboardRoutes(): Router {
     const query = dashboardQuerySchema.parse({
       from: typeof req.query.from === "string" ? req.query.from : shift(today, -29),
       to: typeof req.query.to === "string" ? req.query.to : today,
+      seasonId: typeof req.query.seasonId === "string" ? req.query.seasonId : undefined,
     });
 
     res.json({ success: true, data: await dashboardService.get(actorOf(req).user.permissions, query) });

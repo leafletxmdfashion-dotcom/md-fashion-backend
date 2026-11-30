@@ -72,6 +72,11 @@ export const PERMISSION_GROUPS = [
         label: "Dispatch and adjust",
         description: "Dispatch goods, correct counts, reverse dispatches, merge items.",
       },
+      {
+        key: "godown.import",
+        label: "Import items",
+        description: "Record finished items bought from other vendors into the godown, and reverse them.",
+      },
     ],
   },
   {
@@ -114,6 +119,23 @@ export const PERMISSION_GROUPS = [
     ],
   },
   {
+    module: "Seasons",
+    permissions: [
+      { key: "seasons.view", label: "View seasons", description: "The seasons and what each one covers." },
+      {
+        key: "seasons.manage",
+        label: "Start & end seasons",
+        description: "Start a season, rename it, set cutting rates, and end it (its dates are then locked).",
+      },
+      {
+        key: "seasons.reopen",
+        label: "Reopen a season",
+        description:
+          "Reopen the season that ended last, with a reason (its cutting pay is taken back until it ends again).",
+      },
+    ],
+  },
+  {
     module: "Users & roles",
     permissions: [
       { key: "users.view", label: "View users", description: "Who has an account and their role." },
@@ -122,12 +144,7 @@ export const PERMISSION_GROUPS = [
       {
         key: "settings.manage",
         label: "Manage settings",
-        description: "Company details, lot numbering, default reorder level and approval rules.",
-      },
-      {
-        key: "approvals.decide",
-        label: "Approve corrections",
-        description: "Approve or reject requests to reverse or adjust posted records.",
+        description: "Company details, lot numbering, default reorder level.",
       },
       {
         key: "audit.view",

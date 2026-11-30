@@ -38,9 +38,9 @@ function audit(actor: AuthContext, meta: ClientMeta) {
 const money = (value: string | number | null | undefined) => Number(value ?? 0).toFixed(2);
 
 /** Ledger rows with the kind they count under (a reversal counts under what it reverses). */
-const ENTRIES = (karigarId?: string) => Prisma.sql`
+export const ENTRIES = (karigarId?: string) => Prisma.sql`
   SELECT l.id, l.seq, l.karigar_id, l.entry_date, l.type, l.amount, l.description, l.method, l.category, l.reference,
-         l.source_type, l.source_id, l.created_by, l.created_at,
+         l.source_type, l.source_id, l.created_by, l.created_at, l.season_id,
          CASE WHEN l.type IN ('EARNING', 'EARNING_REVERSAL') THEN 'EARNING'
               WHEN COALESCE(o.type, l.type) IN ('OTHER_PLUS', 'OTHER_MINUS') THEN 'OTHER'
               WHEN l.type = 'ENTRY_REVERSAL' THEN o.type ELSE l.type END AS kind,
@@ -52,7 +52,7 @@ const ENTRIES = (karigarId?: string) => Prisma.sql`
   ${karigarId ? Prisma.sql`WHERE l.karigar_id = ${karigarId}::uuid` : Prisma.empty}`;
 
 /** Per person: balance and what it is made of. */
-const TOTALS = (karigarId?: string) => Prisma.sql`
+const TOTALS = (karigarId?: string, asOf?: string, from?: string, seasonId?: string) => Prisma.sql`
   SELECT e.karigar_id, sum(e.amount) AS balance,
          COALESCE(sum(e.amount) FILTER (WHERE e.kind = 'EARNING'), 0) AS earned,
          COALESCE(-sum(e.amount) FILTER (WHERE e.kind = 'PAYMENT'), 0) AS paid,
@@ -61,7 +61,13 @@ const TOTALS = (karigarId?: string) => Prisma.sql`
          COALESCE(sum(e.amount) FILTER (WHERE e.kind = 'CREDIT'), 0) AS credits,
          COALESCE(sum(e.amount) FILTER (WHERE e.kind = 'RECOVERY'), 0) AS recovered,
          max(e.entry_date) AS last_date
-  FROM (${ENTRIES(karigarId)}) e GROUP BY e.karigar_id`;
+  FROM (${ENTRIES(karigarId)}) e
+  WHERE true
+  ${asOf ? Prisma.sql`AND e.entry_date <= ${asOf}::date` : Prisma.empty}
+  ${from ? Prisma.sql`AND e.entry_date >= ${from}::date` : Prisma.empty}
+  ${seasonId && from ? Prisma.sql`AND e.season_id = ${seasonId}::uuid` : Prisma.empty}
+  ${seasonId && !from ? Prisma.sql`AND (e.season_id IS NULL OR e.season_id IN (SELECT id FROM seasons WHERE number <= (SELECT number FROM seasons WHERE id = ${seasonId}::uuid)))` : Prisma.empty}
+  GROUP BY e.karigar_id`;
 
 interface TotalsRow {
   balance: string | null;
@@ -209,9 +215,16 @@ export const paymentsService = {
 
     if (query.active) clauses.push(Prisma.sql`k.active = ${query.active === "true"}`);
 
+    // Someone who joined after the day was not on the books yet.
+    if (query.asOf) {
+      clauses.push(Prisma.sql`(k.created_at < ${query.asOf}::date + 1
+        OR EXISTS (SELECT 1 FROM karigar_ledger x WHERE x.karigar_id = k.id AND x.entry_date <= ${query.asOf}::date))`);
+    }
+
     const filter = where(clauses);
-    const from = Prisma.sql`FROM karigars k LEFT JOIN (${TOTALS()}) t ON t.karigar_id = k.id`;
-    const month = `${factoryToday().slice(0, 7)}-01`;
+    const from = Prisma.sql`FROM karigars k LEFT JOIN (${TOTALS(undefined, query.asOf, undefined, query.seasonId)}) t ON t.karigar_id = k.id`;
+    const end = query.asOf ?? factoryToday();
+    const month = query.from ?? `${end.slice(0, 7)}-01`;
 
     const [rows, [count], [summary]] = await Promise.all([
       prisma.$queryRaw<
@@ -239,7 +252,8 @@ export const paymentsService = {
                COALESCE(-sum(e.amount) FILTER (WHERE e.kind = 'PAYMENT'), 0)::text AS paid,
                COALESCE(-sum(e.amount) FILTER (WHERE e.kind = 'EXPENSE'), 0)::text AS expenses,
                COALESCE(-sum(e.amount) FILTER (WHERE e.kind = 'ADVANCE'), 0)::text AS advances
-        FROM (${ENTRIES()}) e WHERE e.entry_date >= ${month}::date`,
+        FROM (${ENTRIES()}) e WHERE e.entry_date BETWEEN ${month}::date AND ${end}::date
+        ${query.seasonId ? Prisma.sql`AND e.season_id = ${query.seasonId}::uuid` : Prisma.empty}`,
     ]);
 
     return {
@@ -265,8 +279,11 @@ export const paymentsService = {
     };
   },
 
-  /** One person's account summary. */
-  async person(karigarId: string) {
+  /**
+   * One person's account summary (to `period.to` when given). With a period (a season's dates), also
+   * what it opened with and what happened in it, so a balance from before the season is explained.
+   */
+  async person(karigarId: string, period?: { from: string; to: string; seasonId?: string | undefined }) {
     const karigar = await prisma.karigar.findUnique({
       where: { id: karigarId },
       select: { id: true, number: true, name: true, phone: true, category: true, payMode: true, active: true },
@@ -278,9 +295,31 @@ export const paymentsService = {
       SELECT t.balance::text AS balance, t.earned::text AS earned, t.paid::text AS paid, t.advances::text AS advances,
              t.expenses::text AS expenses, t.credits::text AS credits, t.recovered::text AS recovered,
              t.last_date::text AS last_date
-      FROM (${TOTALS(karigarId)}) t`;
+      FROM (${TOTALS(karigarId, period?.to, undefined, period?.seasonId)}) t`;
 
-    return { person: karigar, summary: totalsOf(row) };
+    if (!period) return { person: karigar, summary: totalsOf(row), period: null };
+
+    const [inPeriod] = await prisma.$queryRaw<TotalsRow[]>`
+      SELECT t.balance::text AS balance, t.earned::text AS earned, t.paid::text AS paid, t.advances::text AS advances,
+             t.expenses::text AS expenses, t.credits::text AS credits, t.recovered::text AS recovered,
+             t.last_date::text AS last_date
+      FROM (${TOTALS(karigarId, period.to, period.from, period.seasonId)}) t`;
+    const summary = totalsOf(row);
+    const flows = totalsOf(inPeriod);
+
+    return {
+      person: karigar,
+      summary,
+      // opening + change in the period = the balance at its end (summary.balance).
+      period: {
+        from: period.from,
+        to: period.to,
+        opening: new Prisma.Decimal(summary.balance).minus(flows.balance).toFixed(2),
+        ...flows,
+        change: flows.balance,
+        balance: summary.balance,
+      },
+    };
   },
 
   ledger,

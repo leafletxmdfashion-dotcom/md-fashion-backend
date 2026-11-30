@@ -61,6 +61,39 @@ describe("balances", () => {
     expect((await people(owner, "?balance=owed")).people.map((person) => person.name)).toEqual(["Sita"]);
   });
 
+  it("explains a balance over a period: what it opened with, what happened in it, where it ended", async () => {
+    const { owner, ram } = await stitchedLot();
+
+    // Ram earned Rs 405 today; Rs 100 paid today. A period that starts tomorrow-ish has it all as opening.
+    expect((await entry(owner, ram, "PAYMENT", 100, { method: "CASH" })).status).toBe(201);
+
+    const now = (await owner.get(`/api/v1/payments/people/${ram}?from=${today}&to=${today}`)).body.data;
+
+    expect(now.period).toMatchObject({
+      opening: "0.00",
+      earned: "405.00",
+      paid: "100.00",
+      change: "305.00",
+      balance: "305.00",
+    });
+    expect(now.summary.balance).toBe("305.00");
+
+    // Everything was before this later period: it opens and ends at 305, nothing happens in it.
+    const later = new Date(Date.parse(today) + 86_400_000).toISOString().slice(0, 10);
+    const next = (await owner.get(`/api/v1/payments/people/${ram}?from=${later}&to=${later}`)).body.data;
+
+    expect(next.period).toMatchObject({
+      opening: "305.00",
+      earned: "0.00",
+      paid: "0.00",
+      change: "0.00",
+      balance: "305.00",
+    });
+    // No period: no period figures. Half a period is refused.
+    expect((await owner.get(`/api/v1/payments/people/${ram}`)).body.data.period).toBeNull();
+    expect((await owner.get(`/api/v1/payments/people/${ram}?from=${today}`)).status).toBe(400);
+  });
+
   it("validates amounts and types", async () => {
     const { owner, ram } = await stitchedLot();
 

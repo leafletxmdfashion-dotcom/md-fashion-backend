@@ -13,6 +13,7 @@ import { Prisma } from "../generated/prisma/client";
 //   number → <key>Min=1&<key>Max=9   (inclusive)
 //   date   → <key>From=…&<key>To=…   (inclusive, YYYY-MM-DD)
 //   sort=<key>&dir=asc|desc
+//   carried=1                       (with a date From: also rows dated before it that are still open)
 
 export interface ColumnSpec {
   type: "text" | "number" | "date" | "enum";
@@ -25,6 +26,14 @@ export interface ColumnSpec {
   prefilter?: string;
   sortable?: boolean;
   filterable?: boolean;
+  /**
+   * Date columns only: SQL that is true while the row's work is still open. With `carried=1`, a
+   * From date also lets in such rows dated before it, so a new season's list shows the unfinished
+   * work it carried in (an issue still with Jogadi, a pending bill, open rework).
+   */
+  carried?: string;
+  /** Posting's stable season identity, for a date column shown in a season-scoped list. */
+  seasonSql?: string;
 }
 
 export type ColumnSpecs = Record<string, ColumnSpec>;
@@ -60,6 +69,8 @@ export function columnQueryFields(columns: ColumnSpecs) {
   const sortable = Object.entries(columns)
     .filter(([, column]) => column.sortable !== false)
     .map(([key]) => key) as [string, ...string[]];
+  if (Object.values(columns).some((column) => column.carried)) shape.carried = z.literal("1").optional();
+  if (Object.values(columns).some((column) => column.seasonSql)) shape.seasonId = z.uuid().optional();
   shape.sort = z.enum(sortable).optional();
   shape.dir = z.enum(["asc", "desc"]).default("asc");
   return shape;
@@ -73,6 +84,18 @@ export function contains(text: string): string {
 /** SQL conditions for the active column filters, ready to AND with the caller's own. */
 export function columnFilters(columns: ColumnSpecs, query: Record<string, unknown>): Prisma.Sql[] {
   const clauses: Prisma.Sql[] = [];
+  const seasonColumn = Object.values(columns).find((column) => column.seasonSql);
+  if (seasonColumn?.seasonSql && typeof query.seasonId === "string") {
+    const season = Prisma.raw(seasonColumn.seasonSql);
+    const sameSeason = Prisma.sql`${season} = ${query.seasonId}::uuid`;
+    clauses.push(seasonColumn.carried && query.carried === "1"
+      ? Prisma.sql`(${sameSeason} OR ((${Prisma.raw(seasonColumn.carried)}) AND EXISTS (
+          SELECT 1 FROM seasons selected WHERE selected.id = ${query.seasonId}::uuid AND selected.status = 'OPEN'
+          AND (${season} IN (SELECT id FROM seasons WHERE number < selected.number)
+            OR (${season} IS NULL AND ${Prisma.raw(seasonColumn.sql)} < selected.start_date))
+        )))`
+      : sameSeason);
+  }
   for (const [key, column] of Object.entries(columns)) {
     if (column.filterable === false) continue;
     const sql = Prisma.raw(column.sql);
@@ -89,7 +112,13 @@ export function columnFilters(columns: ColumnSpecs, query: Record<string, unknow
       const cast = Prisma.raw(column.type === "date" ? "::date" : "::numeric");
       const min = query[`${key}${low}`];
       const max = query[`${key}${high}`];
-      if (min !== undefined) clauses.push(Prisma.sql`${sql} >= ${min}${cast}`);
+      if (min !== undefined) {
+        clauses.push(
+          column.carried && query.carried === "1"
+            ? Prisma.sql`(${sql} >= ${min}${cast} OR (${Prisma.raw(column.carried)}))`
+            : Prisma.sql`${sql} >= ${min}${cast}`,
+        );
+      }
       if (max !== undefined) clauses.push(Prisma.sql`${sql} <= ${max}${cast}`);
     }
   }

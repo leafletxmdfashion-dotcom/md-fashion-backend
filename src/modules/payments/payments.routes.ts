@@ -3,7 +3,6 @@ import { Router, type Request, type RequestHandler } from "express";
 import { allRows, sendCsv, type CsvColumn } from "../../lib/csv-export";
 import { CATEGORY_LABEL, karigarCode, label } from "../../lib/labels";
 import { actorOf, clientMeta } from "../../lib/request";
-import { heldForApproval } from "../approvals/approvals";
 import { requireAuth } from "../auth/auth.middleware";
 import { requirePermission } from "../permissions/permission.middleware";
 import {
@@ -16,6 +15,7 @@ import {
   reverseSchema,
   type LedgerQuery,
   type PeopleQuery,
+  personQuerySchema,
 } from "./payments.schema";
 import { paymentsService } from "./payments.service";
 
@@ -139,7 +139,9 @@ export function paymentsRoutes(): Router {
   }) satisfies RequestHandler);
 
   router.get("/people/:id", view, (async (req, res) => {
-    res.json({ success: true, data: await paymentsService.person(idOf(req)) });
+    const { from, to, seasonId } = personQuerySchema.parse(req.query);
+
+    res.json({ success: true, data: await paymentsService.person(idOf(req), from && to ? { from, to, seasonId } : undefined) });
   }) satisfies RequestHandler);
 
   router.get("/ledger", view, (async (req, res) => {
@@ -161,8 +163,6 @@ export function paymentsRoutes(): Router {
 
   router.post("/entries/:id/reverse", manage, (async (req, res) => {
     const { reason } = reverseSchema.parse(req.body);
-
-    if (await heldForApproval(req, res, { type: "PAYMENT_REVERSAL", targetId: idOf(req), payload: { reason } })) return;
 
     const entry = await paymentsService.reverse(actorOf(req), idOf(req), reason, clientMeta(req));
 

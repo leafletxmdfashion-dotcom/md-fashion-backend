@@ -2,9 +2,8 @@ import { Router, type Request, type RequestHandler } from "express";
 import { z } from "zod";
 
 import { allRows, day, docNumber, EXPORT_MAX, sendCsv } from "../../lib/csv-export";
-import { actorOf, clientMeta } from "../../lib/request";
+import { actorOf, can, clientMeta } from "../../lib/request";
 import { queryRows, rowQueryFields, type RowQuery, type RowSpecs } from "../../lib/row-query";
-import { heldForApproval } from "../approvals/approvals";
 import { requireAuth } from "../auth/auth.middleware";
 import { requirePermission } from "../permissions/permission.middleware";
 import {
@@ -32,6 +31,8 @@ const MOVEMENT_LABEL: Record<string, string> = {
   DISPATCH_REVERSAL: "Dispatch reversed",
   ADJUST_IN: "Count: added",
   ADJUST_OUT: "Count: removed",
+  IMPORT_IN: "Imported",
+  IMPORT_REVERSAL: "Import reversed",
 };
 
 const STAGE_LABEL: Record<string, string> = { production: "In production", packing: "To pack", done: "Finished" };
@@ -53,16 +54,23 @@ const STOCK_SPECS: RowSpecs<StockItem> = {
   inProduction: { type: "number", value: (row) => row.inProduction },
   toPack: { type: "number", value: (row) => row.toPack },
   packed: { type: "number", value: (row) => row.packed },
+  imported: { type: "number", value: (row) => row.imported },
   in: { type: "number", value: (row) => row.in },
   out: { type: "number", value: (row) => row.out },
   dispatched: { type: "number", value: (row) => row.dispatched },
   balance: { type: "number", value: (row) => row.balance },
+  value: { type: "number", value: (row) => (row.value === null ? 0 : Number(row.value)) },
   lastMovement: { type: "date", value: (row) => day(row.lastMovementAt) },
 };
 const stockQuerySchema = z.object({
   articleId: z.uuid().optional(),
   // "true": only items with pieces in the godown; left out: every item with lots or stock.
   inStock: z.enum(["true", "false"]).optional(),
+  /** Stock as it stood at the end of this day (a past season's close). */
+  asOf: z.iso.date().optional(),
+  seasonId: z.uuid().optional(),
+  /** Start of the period the in/out summary covers. */
+  from: z.iso.date().optional(),
   ...rowQueryFields(STOCK_SPECS),
 });
 const stockHaystack = (row: StockItem) =>
@@ -70,14 +78,33 @@ const stockHaystack = (row: StockItem) =>
 
 async function stockRows(req: Request) {
   // SAFETY: column params are validated by the schema; their keys are dynamic.
-  const query = stockQuerySchema.parse(req.query) as RowQuery & { articleId?: string; inStock?: "true" | "false" };
+  const query = stockQuerySchema.parse(req.query) as RowQuery & {
+    articleId?: string;
+    inStock?: "true" | "false";
+    asOf?: string;
+    seasonId?: string;
+    from?: string;
+  };
   const data = await godownService.stock({
     articleId: query.articleId,
     inStock: query.inStock,
+    asOf: query.asOf,
+    seasonId: query.seasonId,
+    from: query.from,
     page: 1,
     pageSize: EXPORT_MAX + 1,
   });
-  return { ...queryRows(data.items, STOCK_SPECS, query, stockHaystack), summary: data.summary };
+  // Stock at cost is money: without costing.view it is never sent, nor sortable.
+  const items = can(req, "costing.view")
+    ? data.items
+    : data.items.map((item) => ({
+        ...item,
+        value: null,
+        provisional: false,
+        sizes: item.sizes.map((size) => ({ ...size, avgCost: null, value: null })),
+      }));
+
+  return { ...queryRows(items, STOCK_SPECS, query, stockHaystack), summary: data.summary };
 }
 
 export function godownRoutes(): Router {
@@ -90,7 +117,7 @@ export function godownRoutes(): Router {
 
   router.get("/stock", view, (async (req, res) => {
     const { matching, page, total, summary } = await stockRows(req);
-    const sum = (key: "inProduction" | "toPack" | "packed" | "dispatched" | "balance") =>
+    const sum = (key: "inProduction" | "toPack" | "packed" | "imported" | "dispatched" | "balance") =>
       matching.reduce((acc, row) => acc + row[key], 0);
 
     res.json({
@@ -103,8 +130,13 @@ export function godownRoutes(): Router {
           inProduction: sum("inProduction"),
           toPack: sum("toPack"),
           packed: sum("packed"),
+          imported: sum("imported"),
           dispatched: sum("dispatched"),
           balance: sum("balance"),
+          /** Stock at cost of the matching items; null without costing.view. */
+          value: can(req, "costing.view")
+            ? matching.reduce((acc, row) => acc + Math.round(Number(row.value ?? 0) * 100), 0) / 100
+            : null,
         },
       },
     });
@@ -112,6 +144,7 @@ export function godownRoutes(): Router {
 
   router.get("/stock/export", view, (async (req, res) => {
     const { matching } = await stockRows(req);
+    const historical = typeof req.query.asOf === "string";
 
     sendCsv(
       req,
@@ -127,17 +160,23 @@ export function godownRoutes(): Router {
               .map((size) => `${size.size} ${size.balance}`)
               .join(", "),
         },
-        { header: "Lots", value: (row) => row.lots },
-        { header: "Cut", value: (row) => row.cut },
-        { header: "In production", value: (row) => row.inProduction },
-        { header: "Good", value: (row) => row.good },
-        { header: "Rejected", value: (row) => row.reject },
-        { header: "To pack", value: (row) => row.toPack },
-        { header: "Packed", value: (row) => row.packed },
+        ...(!historical ? [
+          { header: "Lots", value: (row: StockItem) => row.lots },
+          { header: "Cut", value: (row: StockItem) => row.cut },
+          { header: "In production", value: (row: StockItem) => row.inProduction },
+          { header: "Good", value: (row: StockItem) => row.good },
+          { header: "Rejected", value: (row: StockItem) => row.reject },
+          { header: "To pack", value: (row: StockItem) => row.toPack },
+          { header: "Packed", value: (row: StockItem) => row.packed },
+        ] : []),
+        { header: "Imported", value: (row) => row.imported },
         { header: "In", value: (row) => row.in },
         { header: "Out", value: (row) => row.out },
         { header: "Dispatched", value: (row) => row.dispatched },
         { header: "In stock", value: (row) => row.balance },
+        ...(can(req, "costing.view")
+          ? [{ header: "Stock value (at cost)", value: (row: StockItem) => row.value ?? "" }]
+          : []),
         { header: "Last movement", value: (row) => day(row.lastMovementAt) },
       ],
       matching,
@@ -263,9 +302,6 @@ export function godownRoutes(): Router {
   router.post("/dispatches/:id/reverse", manage, (async (req, res) => {
     const { reason } = reverseSchema.parse(req.body);
 
-    if (await heldForApproval(req, res, { type: "DISPATCH_REVERSAL", targetId: idOf(req), payload: { reason } }))
-      return;
-
     const dispatch = await godownService.reverseDispatch(actorOf(req), idOf(req), reason, clientMeta(req));
 
     res.json({ success: true, data: { dispatch } });
@@ -273,10 +309,6 @@ export function godownRoutes(): Router {
 
   router.post("/adjustments", manage, (async (req, res) => {
     const input = adjustSchema.parse(req.body);
-    const { articleId, ...rest } = input;
-
-    if (await heldForApproval(req, res, { type: "GODOWN_ADJUSTMENT", targetId: articleId, payload: rest })) return;
-
     const adjustment = await godownService.adjust(actorOf(req), input, clientMeta(req));
 
     res.status(201).json({ success: true, data: { adjustment } });

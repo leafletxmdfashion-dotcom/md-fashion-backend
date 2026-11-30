@@ -10,8 +10,7 @@ import { requirePermission } from "../permissions/permission.middleware";
 import type { AuthContext, ClientMeta } from "../sessions/session.types";
 
 // Business settings: one row (app_settings). Company details print on reports, the lot pattern
-// suggests the next lot number, the default reorder level applies to new fabrics, and the
-// approval rules decide whether corrections go through Approvals.
+// suggests the next lot number, and the default reorder level applies to new fabrics.
 
 type Db = Prisma.TransactionClient | typeof prisma;
 
@@ -40,8 +39,6 @@ export const settingsSchema = z.strictObject({
     .max(30, "Keep this under 30 characters.")
     .refine((value) => value.includes("{seq}"), "Include {seq}, the running number.")
     .refine((value) => !/\{(?!seq\}|year\})/.test(value), "Only {seq} and {year} can be used."),
-  approveAdjustments: z.boolean(),
-  approveReversals: z.boolean(),
 });
 
 export type SettingsInput = z.infer<typeof settingsSchema>;
@@ -55,8 +52,6 @@ const DEFAULTS = {
   phone: null,
   defaultReorderLevel: null,
   lotNumberPattern: "LOT-{seq}",
-  approveAdjustments: false,
-  approveReversals: false,
   updatedBy: null,
   updatedAt: new Date(0),
 };
@@ -73,9 +68,7 @@ export async function getSettings(db: Db = prisma) {
     phone: row.phone,
     defaultReorderLevel: row.defaultReorderLevel === null ? null : row.defaultReorderLevel.toNumber(),
     lotNumberPattern: row.lotNumberPattern,
-    approveAdjustments: row.approveAdjustments,
-    approveReversals: row.approveReversals,
-    updatedBy: row.updatedBy?.name ?? null,
+        updatedBy: row.updatedBy?.name ?? null,
     updatedAt: row.updatedAt,
   };
 }

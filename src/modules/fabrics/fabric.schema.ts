@@ -126,6 +126,9 @@ const search = { search: z.string().trim().max(100).optional() };
 export const fabricListQuerySchema = z.object({
   ...search,
   stock: z.enum(["low", "out"]).optional(),
+  /** Stock as it stood at the end of this day (a past season's close), from the ledger. */
+  asOf: z.iso.date().optional(),
+  seasonId: z.uuid().optional(),
   ...columnQueryFields(FABRIC_COLUMNS),
   ...page,
 });
