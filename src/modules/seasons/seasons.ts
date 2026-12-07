@@ -199,7 +199,10 @@ async function start(actor: AuthContext, input: z.infer<typeof startSchema>, met
     const last = await lastClosed(tx);
 
     if (last && input.startDate < day(last.endDate)!) {
-      throw fieldError("startDate", `${last.name} ran until ${formatDay(day(last.endDate)!, "AD")}. Start the next season on or after that date.`);
+      throw fieldError(
+        "startDate",
+        `${last.name} ran until ${formatDay(day(last.endDate)!, "AD")}. Start the next season on or after that date.`,
+      );
     }
 
     const created = await tx.season.create({
@@ -256,7 +259,10 @@ async function update(actor: AuthContext, id: string, input: z.infer<typeof upda
     const last = newStart ? await lastClosed(tx) : null;
 
     if (newStart && last && newStart < day(last.endDate)!) {
-      throw fieldError("startDate", `${last.name} ran until ${formatDay(day(last.endDate)!, "AD")}. Start this season on or after that date.`);
+      throw fieldError(
+        "startDate",
+        `${last.name} ran until ${formatDay(day(last.endDate)!, "AD")}. Start this season on or after that date.`,
+      );
     }
 
     if (newStart && newStart > oldStart) {
@@ -426,7 +432,10 @@ async function closeBlockers(db: Tx | typeof prisma, seasonId: string, from: str
  */
 /** Fabric by unit (KG, METER): bought and used in the season, and in store at its end. Never added across units. */
 async function fabricByUnit(db: Tx | typeof prisma, seasonId: string, from: string, to: string) {
-  const rows = await db.$queryRaw<{ unit: string; bought: number; used: number; left: number }[]>`
+  // numeric sums come back as Decimal, hence Number() below
+  const rows = await db.$queryRaw<
+    { unit: string; bought: Prisma.Decimal; used: Prisma.Decimal; left: Prisma.Decimal }[]
+  >`
     SELECT f.unit,
            COALESCE(sum(m.qty_in) FILTER (WHERE m.type = 'PURCHASE_IN' AND m.season_id = ${seasonId}::uuid
                     AND m.movement_date BETWEEN ${from}::date AND ${to}::date), 0)
@@ -450,7 +459,8 @@ async function fabricByUnit(db: Tx | typeof prisma, seasonId: string, from: stri
  */
 // ponytail: computed on each read, not saved back (a closed season's row is locked); a few seasons a year.
 async function withFabricUnits(row: SeasonRow): Promise<SeasonRow> {
-  if (!row.closing || row.closing.fabric || !row.end_date) return row;
+  // Partial: old saved JSON lacks `fabric` even though Figures says it is always there.
+  if (!row.closing || (row.closing as Partial<Figures>).fabric || !row.end_date) return row;
 
   const fabric = await fabricByUnit(prisma, row.id, day(row.start_date)!, day(row.end_date)!);
 

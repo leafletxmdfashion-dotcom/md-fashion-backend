@@ -1,12 +1,18 @@
 import { randomUUID } from "node:crypto";
 
 import { prisma, Prisma, type Db } from "../../db/prisma";
-import { factoryToday, monthAt } from "../../lib/business-date";
+import { monthAt } from "../../lib/business-date";
 import type { Calendar } from "../../lib/calendar";
 import { AppError, ErrorCode } from "../../lib/errors";
 import { columnFilters, contains, orderBy, page, where } from "../../lib/list-query";
 import { parseScaled, type ColourInput, type MarkerInput, type QtyUnit } from "./cutting.calc";
-import { BATCH_COLUMNS, LOT_COLUMNS, type BatchListQuery, type CuttingDraft, type LotListQuery } from "./cutting.schema";
+import {
+  BATCH_COLUMNS,
+  LOT_COLUMNS,
+  type BatchListQuery,
+  type CuttingDraft,
+  type LotListQuery,
+} from "./cutting.schema";
 
 // Reads of one batch or lot go through Prisma Client; paged lists with column
 // filters are typed raw SQL like the fabric lists. Weights leave the database as
@@ -112,18 +118,26 @@ const sameKg = (a: string, b: string) => parseScaled(a, 6) === parseScaled(b, 6)
  * must stay, under the same colour, number and weight; only their return and
  * confirmed layers can change. Everything not yet issued is rewritten.
  */
-export async function writeDraft(tx: Prisma.TransactionClient, batch: BatchRecord | null, batchId: string, draft: CuttingDraft) {
+export async function writeDraft(
+  tx: Prisma.TransactionClient,
+  batch: BatchRecord | null,
+  batchId: string,
+  draft: CuttingDraft,
+) {
   const colours = batch?.colours ?? [];
   const existingRolls = new Map(colours.flatMap((colour) => colour.rolls.map((roll) => [roll.id, roll] as const)));
   const existingColours = new Map(colours.map((colour) => [colour.id, colour] as const));
-  const keptColours = new Set(colours.filter((colour) => colour.rolls.some((roll) => roll.status !== "DRAFT")).map((c) => c.id));
+  const keptColours = new Set(
+    colours.filter((colour) => colour.rolls.some((roll) => roll.status !== "DRAFT")).map((c) => c.id),
+  );
   const seenRolls = new Set<string>();
 
   draft.colours.forEach((colour, colourIndex) => {
     const path = `colours.${colourIndex}`;
     const existing = colour.id ? existingColours.get(colour.id) : undefined;
 
-    if (colour.id && !existing) throw fieldError(`${path}.name`, "This colour is no longer part of the batch. Reload and try again.");
+    if (colour.id && !existing)
+      throw fieldError(`${path}.name`, "This colour is no longer part of the batch. Reload and try again.");
 
     if (existing && keptColours.has(existing.id) && existing.name !== colour.name) {
       throw fieldError(`${path}.name`, `Fabric has been issued for ${existing.name}, so it cannot be renamed.`);
@@ -133,7 +147,8 @@ export async function writeDraft(tx: Prisma.TransactionClient, batch: BatchRecor
       const rollPath = `${path}.rolls.${rollIndex}`;
       const stored = roll.id ? existingRolls.get(roll.id) : undefined;
 
-      if (roll.id && !stored) throw fieldError(`${rollPath}.thaan`, "This Thaan is no longer part of the batch. Reload and try again.");
+      if (roll.id && !stored)
+        throw fieldError(`${rollPath}.thaan`, "This Thaan is no longer part of the batch. Reload and try again.");
 
       if (!stored) return;
 
@@ -141,7 +156,11 @@ export async function writeDraft(tx: Prisma.TransactionClient, batch: BatchRecor
 
       if (stored.status === "DRAFT") return;
 
-      if (stored.colourId !== colour.id || stored.thaan !== roll.thaan || !sameKg(stored.issuedKg.toFixed(), roll.issuedKg)) {
+      if (
+        stored.colourId !== colour.id ||
+        stored.thaan !== roll.thaan ||
+        !sameKg(stored.issuedKg.toFixed(), roll.issuedKg)
+      ) {
         throw fieldError(
           `${rollPath}.issuedKg`,
           `Thaan ${stored.thaan} has been issued (${stored.issuedKg.toFixed()} ${batch?.lot.fabric?.unit === "METER" ? "m" : "kg"}); its colour, number and weight are fixed. Record a return instead.`,
@@ -152,7 +171,10 @@ export async function writeDraft(tx: Prisma.TransactionClient, batch: BatchRecor
 
   for (const roll of existingRolls.values()) {
     if (roll.status !== "DRAFT" && !seenRolls.has(roll.id)) {
-      throw fieldError("colours", `Thaan ${roll.thaan} has been issued and cannot be removed. Record it as returned instead.`);
+      throw fieldError(
+        "colours",
+        `Thaan ${roll.thaan} has been issued and cannot be removed. Record it as returned instead.`,
+      );
     }
   }
 
@@ -190,7 +212,9 @@ export async function writeDraft(tx: Prisma.TransactionClient, batch: BatchRecor
     });
   }
 
-  const positions = entries.flatMap(({ kept, id, position }) => (kept ? [Prisma.sql`(${id}::uuid, ${position}::int)`] : []));
+  const positions = entries.flatMap(({ kept, id, position }) =>
+    kept ? [Prisma.sql`(${id}::uuid, ${position}::int)`] : [],
+  );
 
   if (positions.length > 0) {
     await tx.$executeRaw`
@@ -199,7 +223,12 @@ export async function writeDraft(tx: Prisma.TransactionClient, batch: BatchRecor
   }
 
   const rolls = entries.flatMap(({ colour, id: colourId }) =>
-    colour.rolls.map((roll, position) => ({ roll, position, colourId, stored: roll.id ? existingRolls.get(roll.id) : undefined })),
+    colour.rolls.map((roll, position) => ({
+      roll,
+      position,
+      colourId,
+      stored: roll.id ? existingRolls.get(roll.id) : undefined,
+    })),
   );
 
   const issued = rolls.flatMap(({ roll, position, stored }) =>
@@ -447,7 +476,13 @@ export async function listBatches(query: BatchListQuery): Promise<{ batches: Bat
       number: row.number,
       cuttingDate: row.cutting_date,
       status: row.status,
-      lot: { id: row.lot_id, lotNumber: row.lot_number, articleName: row.article_name, fabricName: row.fabric_name, unit: row.unit },
+      lot: {
+        id: row.lot_id,
+        lotNumber: row.lot_number,
+        articleName: row.article_name,
+        fabricName: row.fabric_name,
+        unit: row.unit,
+      },
       cuttingMaster: row.master,
       pala: row.pala,
       acceptedPieces: row.pieces,
