@@ -2,7 +2,7 @@ import type { Request } from "express";
 
 import { hasPermission } from "../modules/permissions/permission.service";
 import type { Permission } from "../modules/permissions/permission.types";
-import type { AuthContext, ClientMeta } from "../modules/sessions/session.types";
+import type { AuthContext, Calendar, ClientMeta } from "../modules/sessions/session.types";
 import { errors } from "./errors";
 
 // IP and user agent are audit/risk signals only, never authentication factors.
@@ -43,4 +43,9 @@ export function normalizePhone(phone: string): string {
 /** A login id is an email when it has an @, otherwise a phone number. */
 export function loginLookup(id: string): { email: string } | { phone: string } {
   return id.includes("@") ? { email: normalizeEmail(id) } : { phone: normalizePhone(id) };
+}
+
+/** The calendar the signed-in user sees dates in (month totals, exports); AD when unknown. */
+export function calendarOf(req: Request): Calendar {
+  return req.auth?.user.calendar ?? "AD";
 }

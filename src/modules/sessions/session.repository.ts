@@ -1,7 +1,7 @@
 import { prisma, type Db } from "../../db/prisma";
 import type { TokenHash } from "../../lib/crypto";
 import type { Permission } from "../permissions/permission.types";
-import type { ClientMeta, SessionRevokeReason, SessionSummary, UserStatus } from "./session.types";
+import type { Calendar, ClientMeta, SessionRevokeReason, SessionSummary, UserStatus } from "./session.types";
 
 export interface SessionLookupRow {
   session_id: string;
@@ -14,6 +14,7 @@ export interface SessionLookupRow {
   karigar_id: string | null;
   name: string;
   status: UserStatus;
+  calendar: Calendar;
   role_key: string;
   role_name: string;
   role_rank: number;
@@ -43,7 +44,7 @@ export const sessionRepository = {
   async findValidByTokenHash(tokenHash: TokenHash, idleTimeoutMs: number): Promise<SessionLookupRow | null> {
     const [row] = await prisma.$queryRaw<SessionLookupRow[]>`
       SELECT s.id AS session_id, s.last_seen_at, s.expires_at,
-             u.id AS user_id, u.email, u.phone, u.must_change_password, k.id AS karigar_id, u.name, u.status::text AS status,
+             u.id AS user_id, u.email, u.phone, u.must_change_password, k.id AS karigar_id, u.name, u.status::text AS status, u.calendar::text AS calendar,
              r.key AS role_key, r.name AS role_name, r.rank AS role_rank,
              -- Role rights plus rights given to this person, minus rights taken from them.
              ARRAY(

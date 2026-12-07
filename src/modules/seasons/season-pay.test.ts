@@ -208,6 +208,15 @@ describe("cutting master season pay", () => {
     expect(sum(sections.stitching, "good")).toBe(81);
     expect(sum(sections.purchases, "quantity")).toBe(live.figures.fabricBought);
     expect(sum(sections.fabric, "closing")).toBeCloseTo(live.figures.fabricLeft, 3);
+    // Per unit, agreeing with the fabric sections unit by unit (kg and metres never added together).
+    for (const line of live.figures.fabric as { unit: string; bought: number; used: number; left: number }[]) {
+      const ofUnit = (rows: Rows) => (rows as (Record<string, number> & { unit: unknown })[]).filter((row) => row.unit === (line.unit === "METER" ? "m" : "kg"));
+
+      expect(sum(ofUnit(sections.purchases), "quantity")).toBeCloseTo(line.bought, 3);
+      expect(sum(ofUnit(sections.fabric), "toCutting")).toBeCloseTo(line.used, 3);
+      expect(sum(ofUnit(sections.fabric), "closing")).toBeCloseTo(line.left, 3);
+    }
+    expect(live.figures.fabric.map((line: { unit: string }) => line.unit)).toEqual(["KG"]);
     expect(sum(sections.costs, "amount")).toBeCloseTo(live.figures.cost, 2);
     expect(sections.quality.received).toBe(sum(sections.stitching, "received"));
     for (const row of sections.fabric as Rows) {
@@ -225,6 +234,13 @@ describe("cutting master season pay", () => {
     expect(ended.figures).toMatchObject({ cut: 168, cuttingPay: 420 });
     expect(ended.season.figures).toEqual(ended.figures);
     expect(ended.lots.every((lot: { carriesOn: boolean }) => lot.carriesOn)).toBe(true);
+
+    // Seasons ended before fabric was saved per unit get it worked out again, matching what was saved.
+    await sql(`UPDATE seasons SET closing = closing - 'fabric' WHERE id = '${id}'`);
+    const legacy = (await owner.get(`/api/v1/seasons/${id}/summary`)).body.data;
+
+    expect(legacy.figures.fabric).toEqual(ended.figures.fabric);
+    expect((await owner.get("/api/v1/seasons")).body.data.seasons[0].figures.fabric).toEqual(ended.figures.fabric);
 
     // A store keeper sees the work but not the money.
     await createUser({ email: "store@garment.test", role: "STORE_KEEPER" });

@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 
 import { prisma, Prisma, transaction } from "../../db/prisma";
 import { factoryToday } from "../../lib/business-date";
+import type { Calendar } from "../../lib/calendar";
 import { AppError, ErrorCode, errors } from "../../lib/errors";
 import { articleService } from "../articles/article.service";
 import { recordAudit } from "../audit/audit.service";
@@ -566,8 +567,8 @@ async function lotDetail(id: string, showCost: boolean) {
 export type LotDetailDto = Awaited<ReturnType<typeof lotDetail>>;
 
 export const lotService = {
-  async list(query: LotListQuery) {
-    const [page, summary] = await Promise.all([listLots(query), productionSummary()]);
+  async list(query: LotListQuery, calendar: Calendar) {
+    const [page, summary] = await Promise.all([listLots(query), productionSummary(calendar)]);
 
     return { ...page, summary };
   },

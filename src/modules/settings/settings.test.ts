@@ -1,5 +1,7 @@
 import { beforeEach, describe, expect, it } from "vitest";
 
+import { factoryToday } from "../../lib/business-date";
+import { adToBs } from "../../lib/calendar";
 import { cutLot, karigar, post, today } from "../../test/fixtures";
 import { createUser, loggedInClient, resetDatabase, sql } from "../../test/helpers";
 
@@ -92,5 +94,13 @@ describe("settings", () => {
     await owner.send("put", "/api/v1/settings", base);
 
     expect(await next()).toBe(`L-${today.slice(0, 4)}-1`);
+
+    // The Nepali year: the same for every user, whatever calendar they read in.
+    await owner.send("put", "/api/v1/settings", { ...base, lotNumberPattern: "L-{bsYear}-{seq}" });
+
+    expect(await next()).toBe(`L-${adToBs(factoryToday()).year}-1`);
+    expect(
+      (await owner.send("put", "/api/v1/settings", { ...base, lotNumberPattern: "L-{bs}-{seq}" })).status,
+    ).toBe(400);
   });
 });

@@ -1,6 +1,8 @@
 import type { ErrorRequestHandler, RequestHandler } from "express";
 import { ZodError } from "zod";
 
+import { formatDay, inBsRange, parseIso, type Calendar } from "./calendar";
+
 // Stable, machine-readable error codes. Clients branch on these, never on messages.
 export const ErrorCode = {
   VALIDATION_ERROR: "VALIDATION_ERROR",
@@ -100,12 +102,19 @@ export const errorHandler: ErrorRequestHandler = (err: unknown, req, res, _next)
     appError = new AppError(500, ErrorCode.INTERNAL_ERROR, "Something went wrong. Please try again.");
   }
 
+  // Messages name dates (a season trigger's "17 Nov 2026", a check's "2026-11-17"): BS users read them in BS.
+  const calendar = req.auth?.user.calendar ?? "AD";
+  const details = appError.details
+    ? Object.fromEntries(
+        Object.entries(appError.details).map(([key, list]) => [key, list.map((text) => datesIn(text, calendar))]),
+      )
+    : undefined;
   const body: ErrorBody = {
     success: false,
     error: {
       code: appError.code,
-      message: appError.message,
-      ...(appError.details ? { details: appError.details } : {}),
+      message: datesIn(appError.message, calendar),
+      ...(details ? { details } : {}),
     },
   };
   res.status(appError.status).json(body);
@@ -127,4 +136,21 @@ function isConcurrencyConflict(err: unknown): boolean {
 
 function isBodyParserError(err: unknown): err is { type: string } {
   return typeof err === "object" && err !== null && "type" in err && typeof err.type === "string" && "status" in err;
+}
+
+const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+
+/** The AD dates written in a message ("17 Nov 2026" or "2026-11-17") in the user's calendar. */
+export function datesIn(text: string, calendar: Calendar): string {
+  if (calendar === "AD") return text;
+
+  const bs = (iso: string, written: string) => (parseIso(iso) && inBsRange(iso) ? formatDay(iso, "BS") : written);
+
+  return text
+    .replace(/\b\d{4}-\d{2}-\d{2}\b/g, (iso) => bs(iso, iso))
+    .replace(
+      /\b(\d{1,2}) (Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) (\d{4})\b/g,
+      (written: string, d: string, mon: string, y: string) =>
+        bs(`${y}-${String(MONTHS.indexOf(mon) + 1).padStart(2, "0")}-${d.padStart(2, "0")}`, written),
+    );
 }

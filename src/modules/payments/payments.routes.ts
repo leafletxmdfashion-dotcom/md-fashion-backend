@@ -2,7 +2,7 @@ import { Router, type Request, type RequestHandler } from "express";
 
 import { allRows, sendCsv, type CsvColumn } from "../../lib/csv-export";
 import { CATEGORY_LABEL, karigarCode, label } from "../../lib/labels";
-import { actorOf, clientMeta } from "../../lib/request";
+import { actorOf, calendarOf, clientMeta } from "../../lib/request";
 import { requireAuth } from "../auth/auth.middleware";
 import { requirePermission } from "../permissions/permission.middleware";
 import {
@@ -102,13 +102,13 @@ export function paymentsRoutes(): Router {
     // SAFETY: column params are validated by the schema; their keys are dynamic.
     const query = peopleQuerySchema.parse(req.query) as PeopleQuery;
 
-    res.json({ success: true, data: await paymentsService.people(query) });
+    res.json({ success: true, data: await paymentsService.people(query, calendarOf(req)) });
   }) satisfies RequestHandler);
 
   router.get("/people/export", view, (async (req, res) => {
     // SAFETY: column params are validated by the schema; their keys are dynamic.
     const query = peopleQuerySchema.parse(req.query) as PeopleQuery;
-    const { people } = await paymentsService.people(allRows(query));
+    const { people } = await paymentsService.people(allRows(query), calendarOf(req));
 
     sendCsv(
       req,

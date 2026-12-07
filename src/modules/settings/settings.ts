@@ -2,6 +2,7 @@ import { Router, type RequestHandler } from "express";
 import { z } from "zod";
 
 import { prisma, transaction, type Prisma } from "../../db/prisma";
+import { adToBs, inBsRange } from "../../lib/calendar";
 import { factoryToday } from "../../lib/business-date";
 import { actorOf, clientMeta } from "../../lib/request";
 import { recordAudit } from "../audit/audit.service";
@@ -38,7 +39,7 @@ export const settingsSchema = z.strictObject({
     .min(1, "Enter a pattern, e.g. LOT-{seq}.")
     .max(30, "Keep this under 30 characters.")
     .refine((value) => value.includes("{seq}"), "Include {seq}, the running number.")
-    .refine((value) => !/\{(?!seq\}|year\})/.test(value), "Only {seq} and {year} can be used."),
+    .refine((value) => !/\{(?!seq\}|year\}|bsYear\})/.test(value), "Only {seq}, {year} and {bsYear} can be used."),
 });
 
 export type SettingsInput = z.infer<typeof settingsSchema>;
@@ -77,12 +78,16 @@ const escapeRegex = (value: string) => value.replace(/[.*+?^${}()|[\]\\]/g, "\\$
 
 /**
  * The next lot number the pattern suggests: the highest running number already used with that
- * pattern (this year, if it has {year}) plus one, zero-padded like the numbers already there.
+ * pattern (this year, if it has {year} (AD) or {bsYear} (Bikram Sambat)) plus one, zero-padded like
+ * the numbers already there. Every user gets the same suggestion, whatever calendar they read in.
  * Lot numbers are still typed; this only pre-fills the field.
  */
 export async function nextLotNumber(pattern: string, db: Db = prisma): Promise<string> {
-  const year = factoryToday().slice(0, 4);
-  const [before = "", after = ""] = pattern.replaceAll("{year}", year).split("{seq}");
+  const today = factoryToday();
+  const [before = "", after = ""] = pattern
+    .replaceAll("{year}", today.slice(0, 4))
+    .replaceAll("{bsYear}", inBsRange(today) ? String(adToBs(today).year) : today.slice(0, 4))
+    .split("{seq}");
   const regex = `^${escapeRegex(before)}([0-9]+)${escapeRegex(after)}$`;
   const rows = await db.$queryRaw<{ lot_number: string }[]>`
     SELECT lot_number FROM production_lots WHERE lot_number ~* ${regex}`;

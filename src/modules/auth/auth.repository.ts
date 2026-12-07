@@ -82,8 +82,15 @@ export const authRepository = {
       WHERE id = ${userId}::uuid`;
   },
 
-  async updateName(db: Db, userId: string, name: string): Promise<void> {
-    await db.user.update({ where: { id: userId }, data: { name } });
+  async updateProfile(
+    db: Db,
+    userId: string,
+    { name, calendar }: { name?: string | undefined; calendar?: "AD" | "BS" | undefined },
+  ): Promise<void> {
+    await db.user.update({
+      where: { id: userId },
+      data: { ...(name !== undefined ? { name } : {}), ...(calendar !== undefined ? { calendar } : {}) },
+    });
   },
 
   /** A password chosen by an admin: the user must replace it at the next sign-in. */

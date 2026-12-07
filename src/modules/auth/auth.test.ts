@@ -184,6 +184,7 @@ describe("GET /auth/me and session validity", () => {
     const res = await client.get("/api/v1/auth/me");
     expect(res.status).toBe(200);
     expect(Object.keys(res.body.data.user).sort()).toEqual([
+      "calendar",
       "email",
       "id",
       "karigarId",
