@@ -1,7 +1,8 @@
 import { randomUUID } from "node:crypto";
 
 import { prisma, Prisma, type Db } from "../../db/prisma";
-import { factoryToday } from "../../lib/business-date";
+import { factoryToday, monthAt } from "../../lib/business-date";
+import type { Calendar } from "../../lib/calendar";
 import { AppError, ErrorCode } from "../../lib/errors";
 import { columnFilters, contains, orderBy, page, where } from "../../lib/list-query";
 import { parseScaled, type ColourInput, type MarkerInput, type QtyUnit } from "./cutting.calc";
@@ -51,11 +52,18 @@ export interface CalcInputs {
   colours: ColourInput[];
 }
 
+/** A cutting's fabric: its lot's. Only wastage lots have none, and they are never cut. */
+export function batchFabric<T>(batch: { lot: { fabric: T | null } }): T {
+  if (!batch.lot.fabric) throw new Error("A cutting lot without a fabric");
+
+  return batch.lot.fabric;
+}
+
 export function calcInputsOf(batch: BatchRecord): CalcInputs {
   return {
     marker: {
       // SAFETY: fabrics.unit has a CHECK constraint allowing only KG and METER.
-      unit: batch.lot.fabric.unit as QtyUnit,
+      unit: batchFabric(batch).unit as QtyUnit,
       widthM: dec(batch.widthM),
       lengthM: dec(batch.lengthM),
       gsm: dec(batch.gsm),
@@ -136,7 +144,7 @@ export async function writeDraft(tx: Prisma.TransactionClient, batch: BatchRecor
       if (stored.colourId !== colour.id || stored.thaan !== roll.thaan || !sameKg(stored.issuedKg.toFixed(), roll.issuedKg)) {
         throw fieldError(
           `${rollPath}.issuedKg`,
-          `Thaan ${stored.thaan} has been issued (${stored.issuedKg.toFixed()} ${batch?.lot.fabric.unit === "METER" ? "m" : "kg"}); its colour, number and weight are fixed. Record a return instead.`,
+          `Thaan ${stored.thaan} has been issued (${stored.issuedKg.toFixed()} ${batch?.lot.fabric?.unit === "METER" ? "m" : "kg"}); its colour, number and weight are fixed. Record a return instead.`,
         );
       }
     });
@@ -286,7 +294,8 @@ const LOT_FROM = Prisma.raw(`
   ) b ON b.lot_id = l.id`);
 
 export async function listLots(query: LotListQuery): Promise<{ lots: LotListItem[]; total: number }> {
-  const clauses = columnFilters(LOT_COLUMNS, query);
+  // Lots made from wastage live on the Stitching page's Wastage tab, not among cut lots.
+  const clauses = [...columnFilters(LOT_COLUMNS, query), Prisma.sql`l.source = 'CUTTING'`];
 
   if (query.search) clauses.push(Prisma.sql`l.search_text LIKE ${contains(query.search)}`);
 
@@ -333,8 +342,10 @@ export interface ProductionSummary {
   openBatches: number;
 }
 
-export async function productionSummary(): Promise<ProductionSummary> {
-  const [statuses, [month], [held], [open]] = await Promise.all([
+/** Lot counts and this month's cutting (the month in the user's calendar). */
+export async function productionSummary(calendar: Calendar): Promise<ProductionSummary> {
+  const month = monthAt(calendar);
+  const [statuses, [cut], [held], [open]] = await Promise.all([
     prisma.$queryRaw<{ status: string; count: number }[]>`
       SELECT status, count(*)::int AS count FROM production_lots GROUP BY status`,
     prisma.$queryRaw<{ pieces: number; wastage: string; consumed: string; wastage_m: string; consumed_m: string }[]>`
@@ -344,7 +355,7 @@ export async function productionSummary(): Promise<ProductionSummary> {
              COALESCE(sum(b.total_wastage_kg) FILTER (WHERE f.unit = 'METER'), 0)::text AS wastage_m,
              COALESCE(sum(b.total_consumed_kg) FILTER (WHERE f.unit = 'METER'), 0)::text AS consumed_m
       FROM cutting_batches b JOIN production_lots l ON l.id = b.lot_id JOIN fabrics f ON f.id = l.fabric_id
-      WHERE b.status = 'FINALIZED' AND b.cutting_date >= date_trunc('month', ${factoryToday()}::date)`,
+      WHERE b.status = 'FINALIZED' AND b.cutting_date BETWEEN ${month.from}::date AND ${month.to}::date`,
     prisma.$queryRaw<{ held: string; held_m: string }[]>`
       SELECT ${IN_CUTTING_KG}::text AS held, ${IN_CUTTING_M}::text AS held_m FROM cutting_movements m`,
     prisma.$queryRaw<{ count: number }[]>`
@@ -353,12 +364,12 @@ export async function productionSummary(): Promise<ProductionSummary> {
 
   return {
     lots: Object.fromEntries(statuses.map((row) => [row.status, row.count])),
-    piecesThisMonth: month!.pieces,
-    wastageKgThisMonth: month!.wastage,
-    consumedKgThisMonth: month!.consumed,
+    piecesThisMonth: cut!.pieces,
+    wastageKgThisMonth: cut!.wastage,
+    consumedKgThisMonth: cut!.consumed,
     inCuttingKg: held!.held,
-    wastageMThisMonth: month!.wastage_m,
-    consumedMThisMonth: month!.consumed_m,
+    wastageMThisMonth: cut!.wastage_m,
+    consumedMThisMonth: cut!.consumed_m,
     inCuttingM: held!.held_m,
     openBatches: open!.count,
   };

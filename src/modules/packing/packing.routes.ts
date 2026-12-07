@@ -3,14 +3,14 @@ import { Router, type Request, type RequestHandler } from "express";
 import { z } from "zod";
 
 import { allRows, docNumber, sendCsv } from "../../lib/csv-export";
-import { karigarCode } from "../../lib/labels";
-import { actorOf, can, clientMeta } from "../../lib/request";
+import { actorOf, calendarOf, can, clientMeta } from "../../lib/request";
 import { queryRows, rowQueryFields, type RowQuery, type RowSpecs } from "../../lib/row-query";
 import { requireAuth } from "../auth/auth.middleware";
 import { requirePermission } from "../permissions/permission.middleware";
 import {
   entryListQuerySchema,
   idParamsSchema,
+  lastRateQuerySchema,
   lineListQuerySchema,
   packSchema,
   reverseSchema,
@@ -18,6 +18,7 @@ import {
   type EntryListQuery,
   type LineListQuery,
 } from "./packing.schema";
+import { setRateSchema } from "../stitching/stitching.schema";
 import { packingService } from "./packing.service";
 
 const idOf = (req: Request) => idParamsSchema.parse(req.params).id;
@@ -54,7 +55,7 @@ const queueHaystack = (row: QueueLot) =>
 
 function packerSpecs(money: boolean): RowSpecs<Packer> {
   return {
-    packer: { type: "text", value: (row) => `${row.name} ${karigarCode(row.number)}` },
+    packer: { type: "text", value: (row) => `${row.name} ${row.code} ${row.members ?? ""}` },
     items: { type: "text", value: (row) => row.items },
     entries: { type: "number", value: (row) => row.entries },
     lots: { type: "number", value: (row) => row.lots },
@@ -64,7 +65,7 @@ function packerSpecs(money: boolean): RowSpecs<Packer> {
     lastDate: { type: "date", value: (row) => row.lastDate },
   };
 }
-const packerHaystack = (row: Packer) => `${row.name} ${karigarCode(row.number)} ${row.items}`;
+const packerHaystack = (row: Packer) => `${row.name} ${row.code} ${row.members ?? ""} ${row.items}`;
 
 async function queueRows(req: Request) {
   // SAFETY: column params are validated by the schema; their keys are dynamic.
@@ -80,8 +81,9 @@ async function packerRows(req: Request) {
   const query = z.object({ ...staffQuerySchema.shape, ...rowQueryFields(specs) }).parse(req.query) as RowQuery & {
     dateFrom?: string;
     dateTo?: string;
+    seasonId?: string;
   };
-  const { staff } = await packingService.staff({ dateFrom: query.dateFrom, dateTo: query.dateTo }, money);
+  const { staff } = await packingService.staff({ dateFrom: query.dateFrom, dateTo: query.dateTo, seasonId: query.seasonId }, money);
   return { ...queryRows(staff, specs, query, packerHaystack), money };
 }
 
@@ -131,7 +133,7 @@ export function packingRoutes(): Router {
   }) satisfies RequestHandler);
 
   router.get("/summary", view, (async (req, res) => {
-    res.json({ success: true, data: await packingService.summary(showMoney(req)) });
+    res.json({ success: true, data: await packingService.summary(showMoney(req), calendarOf(req)) });
   }) satisfies RequestHandler);
 
   router.get("/entries", view, (async (req, res) => {
@@ -157,7 +159,7 @@ export function packingRoutes(): Router {
         { header: "Date", value: (e: Entry) => e.date },
         { header: "Lot", value: (e: Entry) => e.lot.lotNumber },
         { header: "Item / design", value: (e: Entry) => e.lot.articleName },
-        { header: "Packed by", value: (e: Entry) => e.packer.name },
+        { header: "Packed by", value: (e: Entry) => e.packedBy.name },
         { header: "Sizes", value: (e: Entry) => e.sizes },
         { header: "Pieces", value: (e: Entry) => e.pieces },
         ...(money
@@ -174,7 +176,8 @@ export function packingRoutes(): Router {
   }) satisfies RequestHandler);
 
   router.get("/entries/:id", view, (async (req, res) => {
-    res.json({ success: true, data: { entry: await packingService.getEntry(idOf(req), showMoney(req)) } });
+    const { seasonId } = z.object({ seasonId: z.uuid().optional() }).parse(req.query);
+    res.json({ success: true, data: { entry: await packingService.getEntry(idOf(req), showMoney(req), seasonId) } });
   }) satisfies RequestHandler);
 
   router.get("/lines", view, (async (req, res) => {
@@ -196,7 +199,7 @@ export function packingRoutes(): Router {
       [
         { header: "Date", value: (l) => l.date },
         { header: "Entry", value: (l) => docNumber("PK", l.entry.number) },
-        { header: "Packed by", value: (l) => l.packer.name },
+        { header: "Packed by", value: (l) => l.packedBy.name },
         { header: "Lot", value: (l) => l.lot.lotNumber },
         { header: "Item / design", value: (l) => l.articleName },
         { header: "Size", value: (l) => l.sizeLabel },
@@ -231,8 +234,9 @@ export function packingRoutes(): Router {
       res,
       "packing-by-packer",
       [
-        { header: "Code", value: (row: Packer) => karigarCode(row.number) },
-        { header: "Packer", value: (row: Packer) => row.name },
+        { header: "Code", value: (row: Packer) => row.code },
+        { header: "Packed by", value: (row: Packer) => row.name },
+        { header: "Members", value: (row: Packer) => row.members },
         { header: "Items packed", value: (row: Packer) => row.items },
         { header: "Entries", value: (row: Packer) => row.entries },
         { header: "Lots", value: (row: Packer) => row.lots },
@@ -246,14 +250,32 @@ export function packingRoutes(): Router {
     );
   }) satisfies RequestHandler);
 
+  router.get("/last-rate", view, (async (req, res) => {
+    const rate = await packingService.lastRate(lastRateQuerySchema.parse(req.query), showMoney(req));
+
+    res.json({ success: true, data: { rate } });
+  }) satisfies RequestHandler);
+
   router.post("/entries", manage, (async (req, res) => {
     const entry = await packingService.pack(actorOf(req), packSchema.parse(req.body), clientMeta(req));
 
     res.status(201).json({ success: true, data: { entry } });
   }) satisfies RequestHandler);
 
+  // Sets a pending rate or changes one; a change after pay was posted adjusts that pay.
+  router.post("/entries/:id/rate", requirePermission("rates.manage"), requirePermission("costing.view"), (async (
+    req,
+    res,
+  ) => {
+    const entry = await packingService.setRate(actorOf(req), idOf(req), setRateSchema.parse(req.body), clientMeta(req));
+
+    res.json({ success: true, data: { entry } });
+  }) satisfies RequestHandler);
+
   router.post("/entries/:id/reverse", manage, (async (req, res) => {
     const { reason } = reverseSchema.parse(req.body);
+
+
     const entry = await packingService.reverse(actorOf(req), idOf(req), reason, clientMeta(req));
 
     res.json({ success: true, data: { entry } });

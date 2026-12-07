@@ -1,6 +1,8 @@
 import type { ErrorRequestHandler, RequestHandler } from "express";
 import { ZodError } from "zod";
 
+import { formatDay, inBsRange, parseIso, type Calendar } from "./calendar";
+
 // Stable, machine-readable error codes. Clients branch on these, never on messages.
 export const ErrorCode = {
   VALIDATION_ERROR: "VALIDATION_ERROR",
@@ -87,6 +89,9 @@ export const errorHandler: ErrorRequestHandler = (err: unknown, req, res, _next)
   } else if (typeof err === "object" && err !== null && "code" in err && err.code === "P2002") {
     // A unique constraint caught a race the service check could not (e.g. the same email twice at once).
     appError = new AppError(409, ErrorCode.CONFLICT, "This already exists. Reload and try again.");
+  } else if (seasonLock(err)) {
+    // A season trigger refused a date (see migration 20261126000000_seasons): say why, plainly.
+    appError = new AppError(409, ErrorCode.CONFLICT, seasonLock(err)!);
   } else if (isConcurrencyConflict(err)) {
     // Postgres aborted one of two transactions racing for the same rows; the data is intact.
     req.log.warn({ err }, "concurrent update conflict");
@@ -97,16 +102,30 @@ export const errorHandler: ErrorRequestHandler = (err: unknown, req, res, _next)
     appError = new AppError(500, ErrorCode.INTERNAL_ERROR, "Something went wrong. Please try again.");
   }
 
+  // Messages name dates (a season trigger's "17 Nov 2026", a check's "2026-11-17"): BS users read them in BS.
+  const calendar = req.auth?.user.calendar ?? "AD";
+  const details = appError.details
+    ? Object.fromEntries(
+        Object.entries(appError.details).map(([key, list]) => [key, list.map((text) => datesIn(text, calendar))]),
+      )
+    : undefined;
   const body: ErrorBody = {
     success: false,
     error: {
       code: appError.code,
-      message: appError.message,
-      ...(appError.details ? { details: appError.details } : {}),
+      message: datesIn(appError.message, calendar),
+      ...(details ? { details } : {}),
     },
   };
   res.status(appError.status).json(body);
 };
+
+/** The reason a season trigger gave for refusing a date ("SEASON_LOCKED: … ::"), or null. */
+function seasonLock(err: unknown): string | null {
+  const message = typeof err === "object" && err !== null && "message" in err ? String(err.message) : "";
+
+  return /SEASON_LOCKED: (.+?) ::/s.exec(message)?.[1] ?? null;
+}
 
 /** Deadlock (40P01) or serialization failure (40001), as Prisma reports them (P2034, or P2010 for raw SQL). */
 function isConcurrencyConflict(err: unknown): boolean {
@@ -117,4 +136,21 @@ function isConcurrencyConflict(err: unknown): boolean {
 
 function isBodyParserError(err: unknown): err is { type: string } {
   return typeof err === "object" && err !== null && "type" in err && typeof err.type === "string" && "status" in err;
+}
+
+const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+
+/** The AD dates written in a message ("17 Nov 2026" or "2026-11-17") in the user's calendar. */
+export function datesIn(text: string, calendar: Calendar): string {
+  if (calendar === "AD") return text;
+
+  const bs = (iso: string, written: string) => (parseIso(iso) && inBsRange(iso) ? formatDay(iso, "BS") : written);
+
+  return text
+    .replace(/\b\d{4}-\d{2}-\d{2}\b/g, (iso) => bs(iso, iso))
+    .replace(
+      /\b(\d{1,2}) (Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) (\d{4})\b/g,
+      (written: string, d: string, mon: string, y: string) =>
+        bs(`${y}-${String(MONTHS.indexOf(mon) + 1).padStart(2, "0")}-${d.padStart(2, "0")}`, written),
+    );
 }

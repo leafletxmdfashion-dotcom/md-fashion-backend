@@ -10,10 +10,12 @@ export const MOVEMENT_TYPES = [
   "DISPATCH_REVERSAL",
   "ADJUST_IN",
   "ADJUST_OUT",
+  "IMPORT_IN",
+  "IMPORT_REVERSAL",
 ] as const;
 
 export const MOVEMENT_COLUMNS: ColumnSpecs = {
-  date: { type: "date", sql: "m.movement_date" },
+  date: { type: "date", sql: "m.movement_date", seasonSql: "m.season_id" },
   item: { type: "text", sql: "a.search_text", sortSql: "a.name" },
   size: { type: "text", sql: "lower(m.size_label)", sortSql: "m.size_label" },
   type: { type: "enum", sql: "m.type", values: MOVEMENT_TYPES },
@@ -21,7 +23,7 @@ export const MOVEMENT_COLUMNS: ColumnSpecs = {
 };
 
 export const DISPATCH_COLUMNS: ColumnSpecs = {
-  date: { type: "date", sql: "d.dispatch_date" },
+  date: { type: "date", sql: "d.dispatch_date", seasonSql: "d.season_id" },
   number: { type: "number", sql: "d.number" },
   party: { type: "text", sql: "lower(d.party)", sortSql: "d.party" },
   pieces: { type: "number", sql: "d.pieces" },
@@ -29,7 +31,7 @@ export const DISPATCH_COLUMNS: ColumnSpecs = {
 };
 
 export const LOT_COLUMNS: ColumnSpecs = {
-  date: { type: "date", sql: "l.production_date" },
+  date: { type: "date", sql: "l.production_date", seasonSql: "l.season_id" },
   lot: { type: "text", sql: "l.search_text", sortSql: "l.lot_key" },
   item: { type: "text", sql: "lower(l.article_name)", sortSql: "l.article_name" },
   cut: { type: "number", sql: "x.cut" },
@@ -111,6 +113,11 @@ export const stockQuerySchema = z.object({
   pageSize: z.coerce.number().int().min(1).max(200).default(50),
   articleId: z.uuid().optional(),
   inStock: z.enum(["true", "false"]).optional(),
+  /** Stock as it stood at the end of this day (a past season's close), from the ledger. */
+  asOf: z.iso.date().optional(),
+  seasonId: z.uuid().optional(),
+  /** Start of the period the in/out summary covers (default: the month of asOf, or this month). */
+  from: z.iso.date().optional(),
 });
 
 export const movementListQuerySchema = z.object({

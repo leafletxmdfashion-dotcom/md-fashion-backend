@@ -1,7 +1,9 @@
 import { prisma, Prisma, type Db } from "../../db/prisma";
 import { columnFilters, contains, orderBy, page, where } from "../../lib/list-query";
 import { AVG_RATE, FABRIC_COLUMNS, INWARD_COLUMNS, MOVEMENT_COLUMNS, STOCK_VALUE } from "./fabric.columns";
+import { throughSeason } from "../../lib/season-query";
 import type {
+  AddBillInput,
   CreateInwardInput,
   FabricListQuery,
   InwardListQuery,
@@ -59,6 +61,10 @@ export interface InwardDto {
   supplier: string | null;
   invoiceRef: string | null;
   notes: string | null;
+  /** PENDING: fabric received, bill (rate) still to come. */
+  billStatus: "PENDING" | "BILLED";
+  /** When a pending purchase got its bill. */
+  billed: { at: Date; by: string | null } | null;
   createdBy: string | null;
   createdAt: Date;
   reversal: { at: Date; by: string | null; reason: string } | null;
@@ -84,6 +90,24 @@ const FABRIC_SELECT = Prisma.raw(`
   ${AVG_RATE}::float8 AS avg_rate, ${STOCK_VALUE}::float8 AS stock_value`);
 
 const FABRIC_FROM = Prisma.raw("FROM fabrics f JOIN fabric_stock s ON s.fabric_id = f.id");
+
+/**
+ * The stock row (alias s) as it stood at the end of a day, rebuilt from the ledger exactly as the
+ * fabric_stock triggers keep it: balance, movement count, and billed purchases for the average rate.
+ */
+function stockFrom(asOf: string | undefined, seasonId?: string): Prisma.Sql {
+  if (!asOf) return FABRIC_FROM;
+
+  return Prisma.sql`FROM fabrics f JOIN LATERAL (
+    SELECT f.id AS fabric_id, COALESCE(sum(m.qty_in - m.qty_out), 0) AS balance, count(m.id)::int AS movement_count,
+           COALESCE(sum(CASE m.type WHEN 'PURCHASE_IN' THEN 1 WHEN 'PURCHASE_REVERSAL' THEN -1 ELSE 0 END
+                        * (m.qty_in + m.qty_out)) FILTER (WHERE i.bill_status = 'BILLED'), 0) AS purchased_qty,
+           COALESCE(sum(CASE m.type WHEN 'PURCHASE_IN' THEN 1 WHEN 'PURCHASE_REVERSAL' THEN -1 ELSE 0 END
+                        * i.amount) FILTER (WHERE i.bill_status = 'BILLED'), 0) AS purchased_amount
+    FROM fabric_movements m LEFT JOIN fabric_inwards i ON i.id = m.inward_id
+    WHERE m.fabric_id = f.id AND m.movement_date <= ${asOf}::date AND ${throughSeason("m.season_id", seasonId)}
+  ) s ON true`;
+}
 
 // "Needs reorder" = out of stock, or at or below its reorder level.
 const NEEDS_REORDER = Prisma.raw("(s.balance <= 0 OR s.balance <= f.low_stock_threshold)");
@@ -128,12 +152,14 @@ const INWARD_SELECT = Prisma.raw(`
   i.id, i.number, i.fabric_id, f.code AS fabric_code, f.name AS fabric_name, f.unit AS fabric_unit,
   i.inward_date::text AS inward_date, i.quantity::float8 AS quantity, i.rate::float8 AS rate, i.amount::float8 AS amount,
   i.supplier, i.invoice_ref, i.notes, cu.name AS created_by_name, i.created_at,
-  i.reversed_at, ru.name AS reversed_by_name, i.reversal_reason`);
+  i.reversed_at, ru.name AS reversed_by_name, i.reversal_reason,
+  i.bill_status, i.billed_at, bu.name AS billed_by_name`);
 
 const INWARD_JOINS = Prisma.raw(`
   JOIN fabrics f ON f.id = i.fabric_id
   LEFT JOIN users cu ON cu.id = i.created_by
-  LEFT JOIN users ru ON ru.id = i.reversed_by`);
+  LEFT JOIN users ru ON ru.id = i.reversed_by
+  LEFT JOIN users bu ON bu.id = i.billed_by`);
 
 interface InwardRow {
   id: string;
@@ -144,8 +170,8 @@ interface InwardRow {
   fabric_unit: string;
   inward_date: string;
   quantity: number;
-  rate: number;
-  amount: number;
+  rate: number | null;
+  amount: number | null;
   supplier: string | null;
   invoice_ref: string | null;
   notes: string | null;
@@ -154,6 +180,9 @@ interface InwardRow {
   reversed_at: Date | null;
   reversed_by_name: string | null;
   reversal_reason: string | null;
+  bill_status: "PENDING" | "BILLED";
+  billed_at: Date | null;
+  billed_by_name: string | null;
 }
 
 function toInward(row: InwardRow): InwardDto {
@@ -168,6 +197,8 @@ function toInward(row: InwardRow): InwardDto {
     supplier: row.supplier,
     invoiceRef: row.invoice_ref,
     notes: row.notes,
+    billStatus: row.bill_status,
+    billed: row.billed_at ? { at: row.billed_at, by: row.billed_by_name } : null,
     createdBy: row.created_by_name,
     createdAt: row.created_at,
     reversal:
@@ -223,6 +254,8 @@ export const fabricRepository = {
     if (query.search) clauses.push(Prisma.sql`f.search_text LIKE ${contains(query.search)}`);
     if (query.stock === "out") clauses.push(Prisma.sql`s.balance <= 0`);
     if (query.stock === "low") clauses.push(NEEDS_REORDER);
+    // A fabric first bought after the day did not exist yet.
+    if (query.asOf) clauses.push(Prisma.sql`EXISTS (SELECT 1 FROM fabric_movements e WHERE e.fabric_id = f.id AND e.movement_date <= ${query.asOf}::date AND ${throughSeason("e.season_id", query.seasonId)})`);
     return clauses;
   },
 
@@ -232,15 +265,19 @@ export const fabricRepository = {
     // Reorder views put the most urgent first: lowest stock relative to its level.
     const fallback = query.stock ? "s.balance / nullif(f.low_stock_threshold, 0) ASC NULLS FIRST, f.name" : "f.name";
     const order = orderBy(FABRIC_COLUMNS, query, fallback, "f.code, f.id");
+    const from = stockFrom(query.asOf, query.seasonId);
+    const existed = query.asOf
+      ? Prisma.sql`WHERE EXISTS (SELECT 1 FROM fabric_movements e WHERE e.fabric_id = f.id AND e.movement_date <= ${query.asOf}::date AND ${throughSeason("e.season_id", query.seasonId)})`
+      : Prisma.empty;
     const [rows, [count], [summary]] = await Promise.all([
-      prisma.$queryRaw<FabricRow[]>`SELECT ${FABRIC_SELECT} ${FABRIC_FROM} ${filter} ${order} ${page(query)}`,
-      prisma.$queryRaw<{ total: number }[]>`SELECT count(*)::int AS total ${FABRIC_FROM} ${filter}`,
+      prisma.$queryRaw<FabricRow[]>`SELECT ${FABRIC_SELECT} ${from} ${filter} ${order} ${page(query)}`,
+      prisma.$queryRaw<{ total: number }[]>`SELECT count(*)::int AS total ${from} ${filter}`,
       prisma.$queryRaw<{ stock_value: number; fabrics: number; in_stock: number; reorder: number }[]>`
         SELECT COALESCE(sum(${Prisma.raw(STOCK_VALUE)}), 0)::float8 AS stock_value,
                count(*)::int AS fabrics,
                count(*) FILTER (WHERE s.balance > 0)::int AS in_stock,
                count(*) FILTER (WHERE ${NEEDS_REORDER})::int AS reorder
-        ${FABRIC_FROM}`,
+        ${from} ${existed}`,
     ]);
     return {
       fabrics: rows.map(toFabric),
@@ -411,18 +448,25 @@ export const fabricRepository = {
   /** Opening (before `from`), in and out within the range, for one fabric. */
   async ledgerSummary(
     fabricId: string,
-    range: { from?: string | undefined; to?: string | undefined },
+    range: { from?: string | undefined; to?: string | undefined; seasonId?: string | undefined },
   ): Promise<{ opening: number; totalIn: number; totalOut: number; closing: number }> {
     const from = range.from ?? null;
     const to = range.to ?? null;
+    const inPeriod = range.seasonId
+      ? Prisma.sql`season_id = ${range.seasonId}::uuid AND (${from}::date IS NULL OR movement_date >= ${from}::date)`
+      : Prisma.sql`(${from}::date IS NULL OR movement_date >= ${from}::date)`;
+    const openingFilter = range.seasonId
+      ? Prisma.sql`(season_id IS DISTINCT FROM ${range.seasonId}::uuid OR movement_date < ${from}::date)`
+      : Prisma.sql`movement_date < ${from}::date`;
     const [row] = await prisma.$queryRaw<{ opening: number; total_in: number; total_out: number }[]>`
-      SELECT COALESCE(sum(qty_in - qty_out) FILTER (WHERE movement_date < ${from}::date), 0)::float8 AS opening,
-             COALESCE(sum(qty_in) FILTER (WHERE ${from}::date IS NULL OR movement_date >= ${from}::date), 0)::float8
+      SELECT COALESCE(sum(qty_in - qty_out) FILTER (WHERE ${openingFilter}), 0)::float8 AS opening,
+             COALESCE(sum(qty_in) FILTER (WHERE ${inPeriod}), 0)::float8
                AS total_in,
-             COALESCE(sum(qty_out) FILTER (WHERE ${from}::date IS NULL OR movement_date >= ${from}::date), 0)::float8
+             COALESCE(sum(qty_out) FILTER (WHERE ${inPeriod}), 0)::float8
                AS total_out
       FROM fabric_movements
-      WHERE fabric_id = ${fabricId}::uuid AND (${to}::date IS NULL OR movement_date <= ${to}::date)`;
+      WHERE fabric_id = ${fabricId}::uuid AND (${to}::date IS NULL OR movement_date <= ${to}::date)
+        AND ${throughSeason("season_id", range.seasonId)}`;
     const { opening, total_in: totalIn, total_out: totalOut } = row!;
     return { opening, totalIn, totalOut, closing: opening + totalIn - totalOut };
   },
@@ -440,15 +484,23 @@ export const inwardRepository = {
         OR i.fabric_id IN (SELECT id FROM fabrics WHERE search_text LIKE ${pattern}))`);
     }
     if (query.fabricId) clauses.push(Prisma.sql`i.fabric_id = ${query.fabricId}::uuid`);
+    // Waiting for a bill = posted (not reversed) and pending.
+    if (query.billStatus === "PENDING") clauses.push(Prisma.sql`i.bill_status = 'PENDING' AND i.reversed_at IS NULL`);
+    if (query.billStatus === "BILLED") clauses.push(Prisma.sql`i.bill_status = 'BILLED'`);
     return clauses;
   },
 
-  async list(
-    query: InwardListQuery,
-  ): Promise<{ inwards: InwardDto[]; total: number; totalAmount: number | null; totalQuantity: Record<string, number> }> {
+  async list(query: InwardListQuery): Promise<{
+    inwards: InwardDto[];
+    total: number;
+    totalAmount: number | null;
+    totalQuantity: Record<string, number>;
+    /** Posted purchases still waiting for their bill (whatever the filter). */
+    billsPending: number;
+  }> {
     const filter = where(this.filterClauses(query));
     const order = orderBy(INWARD_COLUMNS, query, "i.inward_date DESC", "i.number DESC");
-    const [rows, summary] = await Promise.all([
+    const [rows, summary, [pending]] = await Promise.all([
       prisma.$queryRaw<InwardRow[]>`
         SELECT ${INWARD_SELECT} FROM fabric_inwards i ${INWARD_JOINS} ${filter} ${order} ${page(query)}`,
       // Totals cover posted purchases only: a reversed purchase no longer counts.
@@ -457,12 +509,15 @@ export const inwardRepository = {
                COALESCE(sum(i.quantity) FILTER (WHERE i.reversed_at IS NULL), 0)::float8 AS quantity,
                COALESCE(sum(i.amount) FILTER (WHERE i.reversed_at IS NULL), 0)::float8 AS amount
         FROM fabric_inwards i JOIN fabrics f ON f.id = i.fabric_id ${filter} GROUP BY f.unit`,
+      prisma.$queryRaw<{ count: number }[]>`
+        SELECT count(*)::int AS count FROM fabric_inwards WHERE bill_status = 'PENDING' AND reversed_at IS NULL`,
     ]);
     return {
       inwards: rows.map(toInward),
       total: summary.reduce((sum, row) => sum + row.count, 0),
       totalAmount: summary.reduce((sum, row) => sum + row.amount, 0),
       totalQuantity: Object.fromEntries(summary.map((row) => [row.unit, row.quantity])),
+      billsPending: pending!.count,
     };
   },
 
@@ -480,6 +535,7 @@ export const inwardRepository = {
         inwardDate: new Date(input.inwardDate),
         quantity: input.quantity,
         rate: input.rate,
+        billStatus: input.rate === null ? "PENDING" : "BILLED",
         supplier: input.supplier,
         invoiceRef: input.invoiceRef,
         notes: input.notes,
@@ -488,6 +544,23 @@ export const inwardRepository = {
       select: { id: true },
     });
     return inward.id;
+  },
+
+  /** Prices a pending purchase; the fabric_inwards_billed trigger adds it to the average rate. */
+  async addBill(db: Db, id: string, input: AddBillInput, billedBy: string, current: InwardDto): Promise<void> {
+    await db.fabricInward.update({
+      where: { id },
+      data: {
+        rate: input.rate,
+        billStatus: "BILLED",
+        billedAt: new Date(),
+        billedById: billedBy,
+        // Typed at receipt and left out now: kept.
+        supplier: input.supplier ?? current.supplier,
+        invoiceRef: input.invoiceRef ?? current.invoiceRef,
+        notes: input.notes ?? current.notes,
+      },
+    });
   },
 
   async markReversed(db: Db, id: string, reversedBy: string, reason: string): Promise<void> {

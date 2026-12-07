@@ -1,0 +1,11 @@
+# Allowlist: only what the image build needs reaches the build context (never .env).
+*
+!package.json
+!package-lock.json
+!prisma.config.ts
+!prisma
+!tsconfig.json
+!src
+src/generated
+src/test
+**/*.test.ts

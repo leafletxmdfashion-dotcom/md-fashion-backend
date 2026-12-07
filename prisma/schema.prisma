@@ -16,6 +16,14 @@ datasource db {
   provider = "postgresql"
 }
 
+/// The calendar a user sees and enters dates in. Dates are always stored as AD (Gregorian).
+enum Calendar {
+  AD
+  BS
+
+  @@map("calendar")
+}
+
 enum UserStatus {
   ACTIVE
   INVITED
@@ -46,59 +54,88 @@ model RolePermission {
   @@map("role_permissions")
 }
 
+/// A right given to (ALLOW) or taken from (DENY) one person on top of their role. effect: ALLOW | DENY (CHECK).
+model UserPermissionOverride {
+  userId      String   @map("user_id") @db.Uuid
+  permission  String
+  effect      String
+  reason      String?
+  createdById String?  @map("created_by") @db.Uuid
+  createdAt   DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+  user        User     @relation("OverrideUser", fields: [userId], references: [id], onDelete: Cascade, onUpdate: NoAction)
+  createdBy   User?    @relation("OverrideCreatedBy", fields: [createdById], references: [id], onDelete: NoAction, onUpdate: NoAction)
+
+  @@id([userId, permission])
+  @@map("user_permission_overrides")
+}
+
 model User {
-  id                   String               @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  id                   String                   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
   /// Login id: email or phone, at least one (CHECK constraint). Email lower-cased, phone digits with optional leading +.
-  email                String?              @unique
-  phone                String?              @unique
+  email                String?                  @unique
+  phone                String?                  @unique
   name                 String
-  passwordHash         String?              @map("password_hash")
-  status               UserStatus           @default(INVITED)
-  roleId               String               @map("role_id") @db.Uuid
-  failedLoginCount     Int                  @default(0) @map("failed_login_count")
-  lastFailedLoginAt    DateTime?            @map("last_failed_login_at") @db.Timestamptz(6)
-  lockedUntil          DateTime?            @map("locked_until") @db.Timestamptz(6)
-  lastLoginAt          DateTime?            @map("last_login_at") @db.Timestamptz(6)
-  passwordChangedAt    DateTime?            @map("password_changed_at") @db.Timestamptz(6)
+  passwordHash         String?                  @map("password_hash")
+  status               UserStatus               @default(INVITED)
+  roleId               String                   @map("role_id") @db.Uuid
+  failedLoginCount     Int                      @default(0) @map("failed_login_count")
+  lastFailedLoginAt    DateTime?                @map("last_failed_login_at") @db.Timestamptz(6)
+  lockedUntil          DateTime?                @map("locked_until") @db.Timestamptz(6)
+  lastLoginAt          DateTime?                @map("last_login_at") @db.Timestamptz(6)
+  passwordChangedAt    DateTime?                @map("password_changed_at") @db.Timestamptz(6)
   /// Set when an admin chose the password; every API call except changing it is refused until it is changed.
-  mustChangePassword   Boolean              @default(false) @map("must_change_password")
-  createdById          String?              @map("created_by") @db.Uuid
-  createdAt            DateTime             @default(now()) @map("created_at") @db.Timestamptz(6)
-  updatedAt            DateTime             @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(6)
-  role                 Role                 @relation(fields: [roleId], references: [id], onDelete: NoAction, onUpdate: NoAction)
-  createdBy            User?                @relation("UserCreatedBy", fields: [createdById], references: [id], onUpdate: NoAction)
-  createdUsers         User[]               @relation("UserCreatedBy")
+  mustChangePassword   Boolean                  @default(false) @map("must_change_password")
+  /// How this user sees and enters dates: AD (Gregorian) or BS (Bikram Sambat). Storage stays AD.
+  calendar             Calendar                 @default(AD)
+  createdById          String?                  @map("created_by") @db.Uuid
+  createdAt            DateTime                 @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt            DateTime                 @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(6)
+  role                 Role                     @relation(fields: [roleId], references: [id], onDelete: NoAction, onUpdate: NoAction)
+  createdBy            User?                    @relation("UserCreatedBy", fields: [createdById], references: [id], onUpdate: NoAction)
+  createdUsers         User[]                   @relation("UserCreatedBy")
   sessions             Session[]
   passwordResets       PasswordResetToken[]
-  invitations          Invitation[]         @relation("InvitationUser")
-  sentInvitations      Invitation[]         @relation("InvitationInvitedBy")
-  auditEventsActed     AuditEvent[]         @relation("AuditActor")
-  auditEventsTargeted  AuditEvent[]         @relation("AuditTarget")
+  invitations          Invitation[]             @relation("InvitationUser")
+  sentInvitations      Invitation[]             @relation("InvitationInvitedBy")
+  auditEventsActed     AuditEvent[]             @relation("AuditActor")
+  auditEventsTargeted  AuditEvent[]             @relation("AuditTarget")
   fabricsCreated       Fabric[]
-  inwardsCreated       FabricInward[]       @relation("InwardCreatedBy")
-  inwardsReversed      FabricInward[]       @relation("InwardReversedBy")
+  inwardsCreated       FabricInward[]           @relation("InwardCreatedBy")
+  inwardsReversed      FabricInward[]           @relation("InwardReversedBy")
+  inwardsBilled        FabricInward[]           @relation("InwardBilledBy")
   movementsCreated     FabricMovement[]
   karigarsCreated      Karigar[]
   karigarEntries       KarigarLedgerEntry[]
+  moneyEntryKinds      MoneyEntryKind[]
+  settingsUpdated      AppSettings[]
   articlesCreated      Article[]
   lotsCreated          ProductionLot[]
-  batchesCreated       CuttingBatch[]       @relation("BatchCreatedBy")
-  batchesFinalized     CuttingBatch[]       @relation("BatchFinalizedBy")
-  batchesReversed      CuttingBatch[]       @relation("BatchReversedBy")
+  batchesCreated       CuttingBatch[]           @relation("BatchCreatedBy")
+  batchesFinalized     CuttingBatch[]           @relation("BatchFinalizedBy")
+  batchesReversed      CuttingBatch[]           @relation("BatchReversedBy")
   cuttingMovements     CuttingMovement[]
   lotCosts             LotCost[]
   jogadiTeamsCreated   JogadiTeam[]
-  stitchingIssues      StitchingIssue[]     @relation("IssueCreatedBy")
-  stitchingIssuesRev   StitchingIssue[]     @relation("IssueReversedBy")
-  stitchingReceipts    StitchingReceipt[]   @relation("ReceiptCreatedBy")
-  stitchingReceiptsRev StitchingReceipt[]   @relation("ReceiptReversedBy")
+  stitchingIssues      StitchingIssue[]         @relation("IssueCreatedBy")
+  rateChanges          RateChange[]
+  stitchingIssuesRev   StitchingIssue[]         @relation("IssueReversedBy")
+  stitchingReceipts    StitchingReceipt[]       @relation("ReceiptCreatedBy")
+  stitchingReceiptsRev StitchingReceipt[]       @relation("ReceiptReversedBy")
   reworkResolutions    ReworkResolution[]
-  karigar              Karigar?             @relation("KarigarLogin")
-  packingCreated       PackingEntry[]       @relation("PackingCreatedBy")
-  packingReversed      PackingEntry[]       @relation("PackingReversedBy")
-  dispatchesCreated    Dispatch[]           @relation("DispatchCreatedBy")
-  dispatchesReversed   Dispatch[]           @relation("DispatchReversedBy")
+  karigar              Karigar?                 @relation("KarigarLogin")
+  packingCreated       PackingEntry[]           @relation("PackingCreatedBy")
+  packingReversed      PackingEntry[]           @relation("PackingReversedBy")
+  dispatchesCreated    Dispatch[]               @relation("DispatchCreatedBy")
+  dispatchesReversed   Dispatch[]               @relation("DispatchReversedBy")
   godownMovements      GodownMovement[]
+  permissionOverrides  UserPermissionOverride[] @relation("OverrideUser")
+  overridesGranted     UserPermissionOverride[] @relation("OverrideCreatedBy")
+  wastageCreated       WastageEntry[]           @relation("WastageCreatedBy")
+  wastageReversed      WastageEntry[]           @relation("WastageReversedBy")
+  seasonsStarted       Season[]                 @relation("SeasonStartedBy")
+  seasonsClosed        Season[]                 @relation("SeasonClosedBy")
+  importsCreated       VendorImport[]           @relation("ImportCreatedBy")
+  importsReversed      VendorImport[]           @relation("ImportReversedBy")
 
   @@index([roleId, status], map: "users_role_status_idx")
   @@map("users")
@@ -153,20 +190,30 @@ model Invitation {
 }
 
 model AuditEvent {
-  id           String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
-  eventType    String   @map("event_type")
-  actorUserId  String?  @map("actor_user_id") @db.Uuid
-  targetUserId String?  @map("target_user_id") @db.Uuid
-  sessionId    String?  @map("session_id") @db.Uuid
-  ipAddress    String?  @map("ip_address") @db.Inet
-  userAgent    String?  @map("user_agent")
-  metadata     Json     @default("{}")
-  createdAt    DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
-  actor        User?    @relation("AuditActor", fields: [actorUserId], references: [id], onUpdate: NoAction)
-  target       User?    @relation("AuditTarget", fields: [targetUserId], references: [id], onUpdate: NoAction)
+  id            String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  eventType     String   @map("event_type")
+  actorUserId   String?  @map("actor_user_id") @db.Uuid
+  targetUserId  String?  @map("target_user_id") @db.Uuid
+  sessionId     String?  @map("session_id") @db.Uuid
+  ipAddress     String?  @map("ip_address") @db.Inet
+  userAgent     String?  @map("user_agent")
+  metadata      Json     @default("{}")
+  /// Snapshots of the actor at the time, filled by trigger from actor_user_id.
+  actorName     String?  @map("actor_name")
+  actorRoleKey  String?  @map("actor_role_key")
+  actorRoleName String?  @map("actor_role_name")
+  /// The X-Request-Id of the request that made the change (matches the server log).
+  requestId     String?  @map("request_id")
+  createdAt     DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+  actor         User?    @relation("AuditActor", fields: [actorUserId], references: [id], onUpdate: NoAction)
+  target        User?    @relation("AuditTarget", fields: [targetUserId], references: [id], onUpdate: NoAction)
 
   @@index([targetUserId, createdAt(sort: Desc)], map: "audit_events_target_created_idx")
   @@index([eventType, createdAt(sort: Desc)], map: "audit_events_type_created_idx")
+  @@index([createdAt(sort: Desc)], map: "audit_events_created_idx")
+  @@index([actorUserId, createdAt(sort: Desc)], map: "audit_events_actor_created_idx")
+  @@index([ipAddress], map: "audit_events_ip_idx", where: raw("(ip_address IS NOT NULL)"))
+  @@index([sessionId], map: "audit_events_session_idx", where: raw("(session_id IS NOT NULL)"))
   @@map("audit_events")
 }
 
@@ -215,7 +262,8 @@ model FabricInward {
   fabricId       String           @map("fabric_id") @db.Uuid
   inwardDate     DateTime         @map("inward_date") @db.Date
   quantity       Decimal          @db.Decimal(12, 3)
-  rate           Decimal          @db.Decimal(12, 2)
+  /// Null while the bill is pending (bill_status PENDING, CHECK constraint).
+  rate           Decimal?         @db.Decimal(12, 2)
   /// Generated: round(quantity * rate, 2).
   amount         Decimal?         @default(dbgenerated("round((quantity * rate), 2)")) @db.Decimal(14, 2)
   supplier       String?
@@ -226,16 +274,26 @@ model FabricInward {
   reversedAt     DateTime?        @map("reversed_at") @db.Timestamptz(6)
   reversedById   String?          @map("reversed_by") @db.Uuid
   reversalReason String?          @map("reversal_reason")
+  /// PENDING: fabric received, bill not yet; BILLED: priced (CHECK constraint).
+  billStatus     String           @default("BILLED") @map("bill_status")
+  billedAt       DateTime?        @map("billed_at") @db.Timestamptz(6)
+  billedById     String?          @map("billed_by") @db.Uuid
   /// Generated: lower(supplier, invoice), trigram-indexed for search.
   searchText     String?          @default(dbgenerated("lower(((COALESCE(supplier, ''::text) || ' '::text) || COALESCE(invoice_ref, ''::text)))")) @map("search_text")
   fabric         Fabric           @relation(fields: [fabricId], references: [id], onDelete: NoAction, onUpdate: NoAction)
   createdBy      User             @relation("InwardCreatedBy", fields: [createdById], references: [id], onDelete: NoAction, onUpdate: NoAction)
   reversedBy     User?            @relation("InwardReversedBy", fields: [reversedById], references: [id], onDelete: NoAction, onUpdate: NoAction)
+  billedBy       User?            @relation("InwardBilledBy", fields: [billedById], references: [id], onDelete: NoAction, onUpdate: NoAction)
   movements      FabricMovement[]
 
   @@index([inwardDate(sort: Desc), number(sort: Desc)], map: "fabric_inwards_date_idx")
   @@index([fabricId, inwardDate(sort: Desc)], map: "fabric_inwards_fabric_idx")
+  @@index([fabricId], map: "fabric_inwards_pending_idx", where: raw("((bill_status = 'PENDING'::text) AND (reversed_at IS NULL))"))
   @@index([searchText(ops: raw("gin_trgm_ops"))], map: "fabric_inwards_search_idx", type: Gin)
+  seasonId String? @map("season_id") @db.Uuid
+  season Season? @relation(fields: [seasonId], references: [id], onDelete: NoAction, onUpdate: NoAction)
+
+  @@index([seasonId], map: "fabric_inwards_season_idx")
   @@map("fabric_inwards")
 }
 
@@ -265,6 +323,10 @@ model FabricMovement {
   // balances read it index-only. Prisma has no INCLUDE syntax and sees all five columns.
   @@index([fabricId, movementDate, seq, qtyIn, qtyOut], map: "fabric_movements_fabric_idx")
   @@index([type, movementDate(sort: Desc), seq(sort: Desc)], map: "fabric_movements_type_date_idx")
+  seasonId String? @map("season_id") @db.Uuid
+  season Season? @relation(fields: [seasonId], references: [id], onDelete: NoAction, onUpdate: NoAction)
+
+  @@index([seasonId], map: "fabric_movements_season_idx")
   @@map("fabric_movements")
 }
 
@@ -274,7 +336,7 @@ model Karigar {
   number            Int                    @unique @default(autoincrement())
   name              String
   phone             String?
-  /// CUTTING_MASTER | TAILOR | HELPER | PACKER | STAFF | OTHER (CHECK constraint)
+  /// See KARIGAR_CATEGORIES in karigar.schema.ts (CHECK constraint)
   category          String
   /// PER_PIECE | PER_PALA | PER_KG | FIXED_JOB | SALARY (CHECK constraint)
   payMode           String                 @map("pay_mode")
@@ -291,8 +353,10 @@ model Karigar {
   batches           CuttingBatch[]
   jogadiMemberships JogadiMember[]
   issueMemberships  StitchingIssueMember[]
+  soloIssues        StitchingIssue[]
   reworkAssigned    ReworkItem[]
   packingEntries    PackingEntry[]
+  packingMembers    PackingEntryMember[]
   /// The login this person uses to see their own ledger.
   userId            String?                @unique @map("user_id") @db.Uuid
   user              User?                  @relation("KarigarLogin", fields: [userId], references: [id], onUpdate: NoAction)
@@ -303,20 +367,20 @@ model Karigar {
 
 /// Person ledger. Append-only (trigger); one earning per source document, reversed by a negative row.
 model KarigarLedgerEntry {
-  id          String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
-  seq         BigInt   @unique @default(autoincrement())
-  karigarId   String   @map("karigar_id") @db.Uuid
-  entryDate   DateTime @map("entry_date") @db.Date
-  /// EARNING | EARNING_REVERSAL | PAYMENT | ADVANCE | EXPENSE | CREDIT | RECOVERY | ENTRY_REVERSAL (CHECK constraint)
+  id          String          @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  seq         BigInt          @unique @default(autoincrement())
+  karigarId   String          @map("karigar_id") @db.Uuid
+  entryDate   DateTime        @map("entry_date") @db.Date
+  /// EARNING | EARNING_REVERSAL | PAYMENT | ADVANCE | EXPENSE | CREDIT | RECOVERY | OTHER_PLUS | OTHER_MINUS | ENTRY_REVERSAL (CHECK constraint)
   type        String
-  payMode     String   @map("pay_mode")
-  quantity    Decimal  @db.Decimal(18, 6)
-  rate        Decimal  @db.Decimal(12, 2)
+  payMode     String          @map("pay_mode")
+  quantity    Decimal         @db.Decimal(18, 6)
+  rate        Decimal         @db.Decimal(12, 2)
   /// Effect on the balance: + the business owes the person, − the person owes the business.
-  amount      Decimal  @db.Decimal(14, 2)
+  amount      Decimal         @db.Decimal(14, 2)
   /// CUTTING | STITCHING | REWORK | PACKING | MANUAL (CHECK constraint)
-  sourceType  String   @map("source_type")
-  sourceId    String   @map("source_id") @db.Uuid
+  sourceType  String          @map("source_type")
+  sourceId    String          @map("source_id") @db.Uuid
   description String
   /// CASH | BANK | WALLET, for money paid or received (CHECK constraint).
   method      String?
@@ -324,38 +388,63 @@ model KarigarLedgerEntry {
   category    String?
   /// Voucher, cheque or transaction number.
   reference   String?
-  createdById String   @map("created_by") @db.Uuid
-  createdAt   DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
-  karigar     Karigar  @relation(fields: [karigarId], references: [id], onDelete: NoAction, onUpdate: NoAction)
-  createdBy   User     @relation(fields: [createdById], references: [id], onDelete: NoAction, onUpdate: NoAction)
+  /// Set exactly for OTHER_PLUS / OTHER_MINUS: the business's own kind of entry (CHECK constraint).
+  kindId      String?         @map("kind_id") @db.Uuid
+  createdById String          @map("created_by") @db.Uuid
+  createdAt   DateTime        @default(now()) @map("created_at") @db.Timestamptz(6)
+  karigar     Karigar         @relation(fields: [karigarId], references: [id], onDelete: NoAction, onUpdate: NoAction)
+  createdBy   User            @relation(fields: [createdById], references: [id], onDelete: NoAction, onUpdate: NoAction)
+  kind        MoneyEntryKind? @relation(fields: [kindId], references: [id], onDelete: NoAction, onUpdate: NoAction)
 
   @@unique([sourceType, sourceId, karigarId, type], map: "karigar_ledger_once")
   @@index([karigarId, entryDate], map: "karigar_ledger_karigar_idx")
   @@index([entryDate(sort: Desc), seq(sort: Desc)], map: "karigar_ledger_date_idx")
+  seasonId String? @map("season_id") @db.Uuid
+  season Season? @relation(fields: [seasonId], references: [id], onDelete: NoAction, onUpdate: NoAction)
+
+  @@index([seasonId], map: "karigar_ledger_season_idx")
   @@map("karigar_ledger")
+}
+
+/// A kind of money entry the business added ("Bonus", "Fine"...). Name unique ignoring case and spacing.
+model MoneyEntryKind {
+  id          String               @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  name        String
+  /// +1 adds to the balance (business owes more), -1 takes from it (CHECK constraint).
+  sign        Int                  @db.SmallInt
+  movesMoney  Boolean              @default(false) @map("moves_money")
+  active      Boolean              @default(true)
+  createdById String               @map("created_by") @db.Uuid
+  createdAt   DateTime             @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt   DateTime             @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(6)
+  createdBy   User                 @relation(fields: [createdById], references: [id], onDelete: NoAction, onUpdate: NoAction)
+  entries     KarigarLedgerEntry[]
+
+  @@map("money_entry_kinds")
 }
 
 /// An item / design. name_key blocks names that differ only by case, spacing or punctuation.
 model Article {
-  id              String           @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
-  code            String           @unique
+  id              String             @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  code            String             @unique
   name            String
   /// Generated: name lower-cased with every non-alphanumeric removed; unique.
-  nameKey         String?          @unique(map: "articles_name_key_unique") @default(dbgenerated("lower(regexp_replace(name, '[^[:alnum:]]+'::text, ''::text, 'g'::text))")) @map("name_key")
-  defaultFabricId String?          @map("default_fabric_id") @db.Uuid
+  nameKey         String?            @unique(map: "articles_name_key_unique") @default(dbgenerated("lower(regexp_replace(name, '[^[:alnum:]]+'::text, ''::text, 'g'::text))")) @map("name_key")
+  defaultFabricId String?            @map("default_fabric_id") @db.Uuid
   /// Cutting defaults (measurements and size ratio); validated by the API.
-  defaultMarker   Json?            @map("default_marker")
-  active          Boolean          @default(true)
+  defaultMarker   Json?              @map("default_marker")
+  active          Boolean            @default(true)
   /// Generated: lower(code || ' ' || name), trigram-indexed for search.
-  searchText      String?          @default(dbgenerated("lower(((code || ' '::text) || name))")) @map("search_text")
-  createdById     String           @map("created_by") @db.Uuid
-  createdAt       DateTime         @default(now()) @map("created_at") @db.Timestamptz(6)
-  updatedAt       DateTime         @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(6)
-  defaultFabric   Fabric?          @relation(fields: [defaultFabricId], references: [id], onDelete: NoAction, onUpdate: NoAction)
-  createdBy       User             @relation(fields: [createdById], references: [id], onDelete: NoAction, onUpdate: NoAction)
+  searchText      String?            @default(dbgenerated("lower(((code || ' '::text) || name))")) @map("search_text")
+  createdById     String             @map("created_by") @db.Uuid
+  createdAt       DateTime           @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt       DateTime           @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(6)
+  defaultFabric   Fabric?            @relation(fields: [defaultFabricId], references: [id], onDelete: NoAction, onUpdate: NoAction)
+  createdBy       User               @relation(fields: [createdById], references: [id], onDelete: NoAction, onUpdate: NoAction)
   lots            ProductionLot[]
   godownMovements GodownMovement[]
   godownStock     GodownStock[]
+  importLines     VendorImportLine[]
 
   @@index([searchText(ops: raw("gin_trgm_ops"))], map: "articles_search_idx", type: Gin)
   @@map("articles")
@@ -371,11 +460,14 @@ model ProductionLot {
   articleId         String             @map("article_id") @db.Uuid
   articleCode       String             @map("article_code")
   articleName       String             @map("article_name")
-  fabricId          String             @map("fabric_id") @db.Uuid
+  /// Null only for a lot made from wastage (CHECK constraint).
+  fabricId          String?            @map("fabric_id") @db.Uuid
   productionDate    DateTime           @map("production_date") @db.Date
   targetQuantity    Int?               @map("target_quantity")
   /// DRAFT | ACTIVE | COMPLETED | CANCELLED (CHECK constraint)
   status            String             @default("DRAFT")
+  /// CUTTING | WASTAGE: made from wastage, no fabric (wastage_entries) (CHECK constraint)
+  source            String             @default("CUTTING")
   notes             String?
   /// Generated: lower(lot number, article code and name), trigram-indexed for search.
   searchText        String?            @default(dbgenerated("lower(((((lot_number || ' '::text) || article_code) || ' '::text) || article_name))")) @map("search_text")
@@ -383,7 +475,7 @@ model ProductionLot {
   createdAt         DateTime           @default(now()) @map("created_at") @db.Timestamptz(6)
   updatedAt         DateTime           @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(6)
   article           Article            @relation(fields: [articleId], references: [id], onDelete: NoAction, onUpdate: NoAction)
-  fabric            Fabric             @relation(fields: [fabricId], references: [id], onDelete: NoAction, onUpdate: NoAction)
+  fabric            Fabric?            @relation(fields: [fabricId], references: [id], onDelete: NoAction, onUpdate: NoAction)
   createdBy         User               @relation(fields: [createdById], references: [id], onDelete: NoAction, onUpdate: NoAction)
   batches           CuttingBatch[]
   movements         CuttingMovement[]
@@ -391,12 +483,18 @@ model ProductionLot {
   costs             LotCost[]
   stitchingIssues   StitchingIssue[]
   stitchingReceipts StitchingReceipt[]
+  rateChanges       RateChange[]
   reworkItems       ReworkItem[]
   packingEntries    PackingEntry[]
   godownMovements   GodownMovement[]
+  wastageEntry      WastageEntry?
 
   @@index([productionDate(sort: Desc), createdAt(sort: Desc)], map: "production_lots_date_idx")
   @@index([searchText(ops: raw("gin_trgm_ops"))], map: "production_lots_search_idx", type: Gin)
+  seasonId String? @map("season_id") @db.Uuid
+  season Season? @relation(fields: [seasonId], references: [id], onDelete: NoAction, onUpdate: NoAction)
+
+  @@index([seasonId], map: "production_lots_season_idx")
   @@map("production_lots")
 }
 
@@ -409,6 +507,10 @@ model CuttingBatch {
   cuttingDate         DateTime          @map("cutting_date") @db.Date
   /// DRAFT | ISSUED | FINALIZED | REVERSED (CHECK constraint)
   status              String            @default("DRAFT")
+  /// Fabric cost posted at a provisional rate (a bill was pending); re-costed when the bill is added.
+  /// Finalized by a season-paid cutting master: paid through the season statement.
+  seasonPay           Boolean           @default(false) @map("season_pay")
+  costProvisional     Boolean           @default(false) @map("cost_provisional")
   notes               String?
   widthM              Decimal?          @map("width_m") @db.Decimal(12, 6)
   lengthM             Decimal?          @map("length_m") @db.Decimal(12, 6)
@@ -458,6 +560,10 @@ model CuttingBatch {
 
   @@index([cuttingDate(sort: Desc), number(sort: Desc)], map: "cutting_batches_date_idx")
   @@index([lotId, number], map: "cutting_batches_lot_idx")
+  seasonId String? @map("season_id") @db.Uuid
+  season Season? @relation(fields: [seasonId], references: [id], onDelete: NoAction, onUpdate: NoAction)
+
+  @@index([seasonId], map: "cutting_batches_season_idx")
   @@map("cutting_batches")
 }
 
@@ -503,6 +609,8 @@ model CuttingRoll {
   /// DRAFT | ISSUED | FINALIZED | REVERSED (CHECK constraint)
   status          String            @default("DRAFT")
   fabricRate      Decimal?          @map("fabric_rate") @db.Decimal(14, 4)
+  /// The fabric had a purchase waiting for its bill when this Thaan was issued: the rate is provisional.
+  rateProvisional Boolean           @default(false) @map("rate_provisional")
   issuedAt        DateTime?         @map("issued_at") @db.Timestamptz(6)
   estimatedPala   Int?              @map("estimated_pala")
   confirmedPala   Int?              @map("confirmed_pala")
@@ -570,6 +678,10 @@ model CuttingMovement {
 
   @@index([batchId, seq], map: "cutting_movements_batch_idx")
   @@index([lotId, seq], map: "cutting_movements_lot_idx")
+  seasonId String? @map("season_id") @db.Uuid
+  season Season? @relation(fields: [seasonId], references: [id], onDelete: NoAction, onUpdate: NoAction)
+
+  @@index([seasonId], map: "cutting_movements_season_idx")
   @@map("cutting_movements")
 }
 
@@ -580,13 +692,18 @@ model LotCost {
   lotId        String        @map("lot_id") @db.Uuid
   /// Null for stitching labour, whose source is a receipt or rework resolution.
   batchId      String?       @map("batch_id") @db.Uuid
-  /// FABRIC_CONSUMED | FABRIC_WASTAGE | CUTTING_LABOUR | STITCHING_LABOUR (CHECK constraint)
+  /// FABRIC_CONSUMED | FABRIC_WASTAGE | CUTTING_LABOUR | STITCHING_LABOUR | PACKING_LABOUR (automatic);
+  /// ACCESSORIES | PROCESSING | OTHER_DIRECT (added by hand on the Costing page) (CHECK constraint)
   kind         String
   entryDate    DateTime      @map("entry_date") @db.Date
   quantity     Decimal       @db.Decimal(18, 6)
   rate         Decimal       @db.Decimal(14, 4)
   amount       Decimal       @db.Decimal(14, 2)
   reversalOfId String?       @unique @map("reversal_of") @db.Uuid
+  /// What a hand-added cost is for (required for those; CHECK constraint).
+  note         String?
+  /// Bill or voucher number of a hand-added cost.
+  reference    String?
   createdById  String        @map("created_by") @db.Uuid
   createdAt    DateTime      @default(now()) @map("created_at") @db.Timestamptz(6)
   lot          ProductionLot @relation(fields: [lotId], references: [id], onDelete: NoAction, onUpdate: NoAction)
@@ -599,15 +716,21 @@ model LotCost {
 
   @@unique([sourceId, kind], map: "lot_costs_once_idx", where: raw("(reversal_of IS NULL)"))
   @@index([lotId, seq], map: "lot_costs_lot_idx")
+  seasonId String? @map("season_id") @db.Uuid
+  season Season? @relation(fields: [seasonId], references: [id], onDelete: NoAction, onUpdate: NoAction)
+
+  @@index([seasonId], map: "lot_costs_season_idx")
   @@map("lot_costs")
 }
 
-/// A Jogadi: a stitching team. Code JG-001… is generated. Name unique ignoring case (expression index).
+/// A team of karigars: JOGADI (stitching) or PACKING (CHECK constraint), fixed once made.
+/// Code JG-001… / PT-001… is generated. Name unique ignoring case (expression index).
 model JogadiTeam {
   id          String           @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
   number      Int              @unique @default(autoincrement())
-  /// Generated: 'JG-' || lpad(number, 3).
-  code        String?          @default(dbgenerated("('JG-'::text || lpad((number)::text, 3, '0'::text))"))
+  kind        String           @default("JOGADI")
+  /// Generated: 'JG-' or 'PT-' || lpad(number, 3).
+  code        String?          @default(dbgenerated("(\nCASE kind\n    WHEN 'PACKING'::text THEN 'PT-'::text\n    ELSE 'JG-'::text\nEND || lpad((number)::text, 3, '0'::text))"))
   name        String
   active      Boolean          @default(true)
   notes       String?
@@ -617,7 +740,9 @@ model JogadiTeam {
   createdBy   User             @relation(fields: [createdById], references: [id], onDelete: NoAction, onUpdate: NoAction)
   members     JogadiMember[]
   issues      StitchingIssue[]
+  packing     PackingEntry[]
 
+  @@index([kind, active], map: "jogadi_teams_kind_idx")
   @@map("jogadi_teams")
 }
 
@@ -642,10 +767,14 @@ model StitchingIssue {
   id             String                 @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
   number         Int                    @unique @default(autoincrement())
   lotId          String                 @map("lot_id") @db.Uuid
-  teamId         String                 @map("team_id") @db.Uuid
+  /// A Jogadi team, or (karigarId) one karigar on their own: exactly one is set (CHECK constraint).
+  teamId         String?                @map("team_id") @db.Uuid
+  karigarId      String?                @map("karigar_id") @db.Uuid
+  /// The team's name, or the karigar's, as it was at issue.
   teamName       String                 @map("team_name")
   operation      String
-  rate           Decimal                @db.Decimal(12, 2)
+  /// Null = rate pending: nothing is paid until it is set (see rate_changes).
+  rate           Decimal?               @db.Decimal(12, 2)
   /// EQUAL | PERCENT (CHECK constraint)
   splitMethod    String                 @map("split_method")
   issueDate      DateTime               @map("issue_date") @db.Date
@@ -657,7 +786,8 @@ model StitchingIssue {
   createdById    String                 @map("created_by") @db.Uuid
   createdAt      DateTime               @default(now()) @map("created_at") @db.Timestamptz(6)
   lot            ProductionLot          @relation(fields: [lotId], references: [id], onDelete: NoAction, onUpdate: NoAction)
-  team           JogadiTeam             @relation(fields: [teamId], references: [id], onDelete: NoAction, onUpdate: NoAction)
+  team           JogadiTeam?            @relation(fields: [teamId], references: [id], onDelete: NoAction, onUpdate: NoAction)
+  karigar        Karigar?               @relation(fields: [karigarId], references: [id], onDelete: NoAction, onUpdate: NoAction)
   createdBy      User                   @relation("IssueCreatedBy", fields: [createdById], references: [id], onDelete: NoAction, onUpdate: NoAction)
   reversedBy     User?                  @relation("IssueReversedBy", fields: [reversedById], references: [id], onDelete: NoAction, onUpdate: NoAction)
   lines          StitchingIssueLine[]
@@ -668,6 +798,11 @@ model StitchingIssue {
   @@index([issueDate(sort: Desc), number(sort: Desc)], map: "stitching_issues_date_idx")
   @@index([lotId], map: "stitching_issues_lot_idx")
   @@index([teamId], map: "stitching_issues_team_idx")
+  @@index([karigarId], map: "stitching_issues_karigar_idx", where: raw("(karigar_id IS NOT NULL)"))
+  seasonId String? @map("season_id") @db.Uuid
+  season Season? @relation(fields: [seasonId], references: [id], onDelete: NoAction, onUpdate: NoAction)
+
+  @@index([seasonId], map: "stitching_issues_season_idx")
   @@map("stitching_issues")
 }
 
@@ -727,6 +862,10 @@ model StitchingReceipt {
 
   @@index([issueId], map: "stitching_receipts_issue_idx")
   @@index([lotId], map: "stitching_receipts_lot_idx")
+  seasonId String? @map("season_id") @db.Uuid
+  season Season? @relation(fields: [seasonId], references: [id], onDelete: NoAction, onUpdate: NoAction)
+
+  @@index([seasonId], map: "stitching_receipts_season_idx")
   @@map("stitching_receipts")
 }
 
@@ -794,38 +933,66 @@ model ReworkResolution {
   createdBy    User       @relation(fields: [createdById], references: [id], onDelete: NoAction, onUpdate: NoAction)
 
   @@index([reworkId], map: "rework_resolutions_rework_idx")
+  seasonId String? @map("season_id") @db.Uuid
+  season Season? @relation(fields: [seasonId], references: [id], onDelete: NoAction, onUpdate: NoAction)
+
+  @@index([seasonId], map: "rework_resolutions_season_idx")
   @@map("rework_resolutions")
 }
 
-/// Good pieces of a lot packed by one person, per size. Paid per piece. POSTED | REVERSED (CHECK constraint).
+/// Good pieces of a lot packed by a packing team (older entries: one person), per size. Paid per
+/// piece, split equally over the team. CHECK: exactly one of packer and team. POSTED | REVERSED (CHECK).
 model PackingEntry {
-  id             String           @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
-  number         Int              @unique @default(autoincrement())
-  lotId          String           @map("lot_id") @db.Uuid
-  packerId       String           @map("packer_id") @db.Uuid
-  packerName     String           @map("packer_name")
-  packDate       DateTime         @map("pack_date") @db.Date
+  id             String               @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  number         Int                  @unique @default(autoincrement())
+  lotId          String               @map("lot_id") @db.Uuid
+  packerId       String?              @map("packer_id") @db.Uuid
+  packerName     String?              @map("packer_name")
+  teamId         String?              @map("team_id") @db.Uuid
+  teamName       String?              @map("team_name")
+  packDate       DateTime             @map("pack_date") @db.Date
   pieces         Int
-  rate           Decimal          @db.Decimal(12, 2)
-  earning        Decimal          @db.Decimal(14, 2)
+  /// Null = rate pending: earning stays 0 and nothing is paid until it is set (see rate_changes).
+  rate           Decimal?             @db.Decimal(12, 2)
+  earning        Decimal              @db.Decimal(14, 2)
   notes          String?
-  status         String           @default("POSTED")
-  reversedAt     DateTime?        @map("reversed_at") @db.Timestamptz(6)
-  reversedById   String?          @map("reversed_by") @db.Uuid
-  reversalReason String?          @map("reversal_reason")
-  createdById    String           @map("created_by") @db.Uuid
-  createdAt      DateTime         @default(now()) @map("created_at") @db.Timestamptz(6)
-  lot            ProductionLot    @relation(fields: [lotId], references: [id], onDelete: NoAction, onUpdate: NoAction)
-  packer         Karigar          @relation(fields: [packerId], references: [id], onDelete: NoAction, onUpdate: NoAction)
-  createdBy      User             @relation("PackingCreatedBy", fields: [createdById], references: [id], onDelete: NoAction, onUpdate: NoAction)
-  reversedBy     User?            @relation("PackingReversedBy", fields: [reversedById], references: [id], onDelete: NoAction, onUpdate: NoAction)
+  status         String               @default("POSTED")
+  reversedAt     DateTime?            @map("reversed_at") @db.Timestamptz(6)
+  reversedById   String?              @map("reversed_by") @db.Uuid
+  reversalReason String?              @map("reversal_reason")
+  createdById    String               @map("created_by") @db.Uuid
+  createdAt      DateTime             @default(now()) @map("created_at") @db.Timestamptz(6)
+  lot            ProductionLot        @relation(fields: [lotId], references: [id], onDelete: NoAction, onUpdate: NoAction)
+  packer         Karigar?             @relation(fields: [packerId], references: [id], onDelete: NoAction, onUpdate: NoAction)
+  team           JogadiTeam?          @relation(fields: [teamId], references: [id], onDelete: NoAction, onUpdate: NoAction)
+  members        PackingEntryMember[]
+  createdBy      User                 @relation("PackingCreatedBy", fields: [createdById], references: [id], onDelete: NoAction, onUpdate: NoAction)
+  reversedBy     User?                @relation("PackingReversedBy", fields: [reversedById], references: [id], onDelete: NoAction, onUpdate: NoAction)
   lines          PackingLine[]
   movements      GodownMovement[]
 
   @@index([packDate(sort: Desc), number(sort: Desc)], map: "packing_entries_date_idx")
   @@index([lotId], map: "packing_entries_lot_idx")
   @@index([packerId, packDate], map: "packing_entries_packer_idx")
+  @@index([teamId, packDate], map: "packing_entries_team_idx", where: raw("(team_id IS NOT NULL)"))
+  seasonId String? @map("season_id") @db.Uuid
+  season Season? @relation(fields: [seasonId], references: [id], onDelete: NoAction, onUpdate: NoAction)
+
+  @@index([seasonId], map: "packing_entries_season_idx")
   @@map("packing_entries")
+}
+
+/// The packing team as it was when the entry was posted; the earning was split equally over them.
+model PackingEntryMember {
+  entryId     String       @map("entry_id") @db.Uuid
+  karigarId   String       @map("karigar_id") @db.Uuid
+  karigarName String       @map("karigar_name")
+  entry       PackingEntry @relation(fields: [entryId], references: [id], onDelete: NoAction, onUpdate: NoAction)
+  karigar     Karigar      @relation(fields: [karigarId], references: [id], onDelete: NoAction, onUpdate: NoAction)
+
+  @@id([entryId, karigarId])
+  @@index([karigarId], map: "packing_entry_members_karigar_idx")
+  @@map("packing_entry_members")
 }
 
 model PackingLine {
@@ -860,6 +1027,10 @@ model Dispatch {
   movements      GodownMovement[]
 
   @@index([dispatchDate(sort: Desc), number(sort: Desc)], map: "dispatches_date_idx")
+  seasonId String? @map("season_id") @db.Uuid
+  season Season? @relation(fields: [seasonId], references: [id], onDelete: NoAction, onUpdate: NoAction)
+
+  @@index([seasonId], map: "dispatches_season_idx")
   @@map("dispatches")
 }
 
@@ -870,13 +1041,14 @@ model GodownMovement {
   articleId      String         @map("article_id") @db.Uuid
   sizeLabel      String         @map("size_label")
   movementDate   DateTime       @map("movement_date") @db.Date
-  /// PACKED_IN | PACKING_REVERSAL | DISPATCH | DISPATCH_REVERSAL | ADJUST_IN | ADJUST_OUT (CHECK constraint)
+  /// PACKED_IN | PACKING_REVERSAL | DISPATCH | DISPATCH_REVERSAL | ADJUST_IN | ADJUST_OUT | IMPORT_IN | IMPORT_REVERSAL (CHECK)
   type           String
   qtyIn          Int            @default(0) @map("qty_in")
   qtyOut         Int            @default(0) @map("qty_out")
   lotId          String?        @map("lot_id") @db.Uuid
   packingEntryId String?        @map("packing_entry_id") @db.Uuid
   dispatchId     String?        @map("dispatch_id") @db.Uuid
+  importId       String?        @map("import_id") @db.Uuid
   reason         String?
   createdById    String         @map("created_by") @db.Uuid
   createdAt      DateTime       @default(now()) @map("created_at") @db.Timestamptz(6)
@@ -884,12 +1056,18 @@ model GodownMovement {
   lot            ProductionLot? @relation(fields: [lotId], references: [id], onDelete: NoAction, onUpdate: NoAction)
   packingEntry   PackingEntry?  @relation(fields: [packingEntryId], references: [id], onDelete: NoAction, onUpdate: NoAction)
   dispatch       Dispatch?      @relation(fields: [dispatchId], references: [id], onDelete: NoAction, onUpdate: NoAction)
+  vendorImport   VendorImport?  @relation(fields: [importId], references: [id], onDelete: NoAction, onUpdate: NoAction)
   createdBy      User           @relation(fields: [createdById], references: [id], onDelete: NoAction, onUpdate: NoAction)
 
   @@index([movementDate(sort: Desc), seq(sort: Desc)], map: "godown_movements_date_idx")
   @@index([articleId, sizeLabel], map: "godown_movements_article_idx")
   @@index([dispatchId], map: "godown_movements_dispatch_idx", where: raw("(dispatch_id IS NOT NULL)"))
   @@index([packingEntryId], map: "godown_movements_packing_idx", where: raw("(packing_entry_id IS NOT NULL)"))
+  @@index([importId], map: "godown_movements_import_idx", where: raw("(import_id IS NOT NULL)"))
+  seasonId String? @map("season_id") @db.Uuid
+  season Season? @relation(fields: [seasonId], references: [id], onDelete: NoAction, onUpdate: NoAction)
+
+  @@index([seasonId], map: "godown_movements_season_idx")
   @@map("godown_movements")
 }
 
@@ -905,4 +1083,171 @@ model GodownStock {
 
   @@id([articleId, sizeLabel])
   @@map("godown_stock")
+}
+
+/// A rate per piece set or changed on a stitching issue or packing entry. A change after work was paid posts
+/// only the difference (karigar_ledger / lot_costs with source RATE_CHANGE and this id). Append-only (trigger).
+model RateChange {
+  id          String        @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  number      Int           @unique @default(autoincrement())
+  /// STITCHING_ISSUE | PACKING_ENTRY (CHECK constraint)
+  sourceType  String        @map("source_type")
+  sourceId    String        @map("source_id") @db.Uuid
+  lotId       String        @map("lot_id") @db.Uuid
+  oldRate     Decimal?      @map("old_rate") @db.Decimal(12, 2)
+  newRate     Decimal       @map("new_rate") @db.Decimal(12, 2)
+  pieces      Int
+  amount      Decimal       @db.Decimal(14, 2)
+  reason      String?
+  createdById String        @map("created_by") @db.Uuid
+  createdAt   DateTime      @default(now()) @map("created_at") @db.Timestamptz(6)
+  lot         ProductionLot @relation(fields: [lotId], references: [id], onDelete: NoAction, onUpdate: NoAction)
+  createdBy   User          @relation(fields: [createdById], references: [id], onDelete: NoAction, onUpdate: NoAction)
+
+  @@index([sourceType, sourceId, createdAt], map: "rate_changes_source_idx")
+  @@map("rate_changes")
+}
+
+/// Business settings: a single row (id is always true). Read by everyone; changed with settings.manage.
+model AppSettings {
+  id                  Boolean  @id @default(true)
+  companyName         String   @map("company_name")
+  address             String?
+  phone               String?
+  defaultReorderLevel Decimal? @map("default_reorder_level") @db.Decimal(12, 3)
+  /// Suggests the next lot number: {seq} (required) and {year}.
+  lotNumberPattern    String   @default("LOT-{seq}") @map("lot_number_pattern")
+  updatedById         String?  @map("updated_by") @db.Uuid
+  updatedAt           DateTime @default(now()) @map("updated_at") @db.Timestamptz(6)
+  updatedBy           User?    @relation(fields: [updatedById], references: [id], onDelete: NoAction, onUpdate: NoAction)
+
+  @@map("app_settings")
+}
+
+/// Items made from wastage: a new lot (W-0001…) with no fabric, issued to a Jogadi or karigar at once.
+/// POSTED | REVERSED (CHECK constraint). Wastage itself is not weighed or costed.
+model WastageEntry {
+  id             String             @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  number         Int                @unique @default(autoincrement())
+  lotId          String             @unique @map("lot_id") @db.Uuid
+  entryDate      DateTime           @map("entry_date") @db.Date
+  pieces         Int
+  notes          String?
+  status         String             @default("POSTED")
+  reversedAt     DateTime?          @map("reversed_at") @db.Timestamptz(6)
+  reversedById   String?            @map("reversed_by") @db.Uuid
+  reversalReason String?            @map("reversal_reason")
+  createdById    String             @map("created_by") @db.Uuid
+  createdAt      DateTime           @default(now()) @map("created_at") @db.Timestamptz(6)
+  lot            ProductionLot      @relation(fields: [lotId], references: [id], onDelete: NoAction, onUpdate: NoAction)
+  createdBy      User               @relation("WastageCreatedBy", fields: [createdById], references: [id], onDelete: NoAction, onUpdate: NoAction)
+  reversedBy     User?              @relation("WastageReversedBy", fields: [reversedById], references: [id], onDelete: NoAction, onUpdate: NoAction)
+  lines          WastageEntryLine[]
+
+  @@index([entryDate(sort: Desc), number(sort: Desc)], map: "wastage_entries_date_idx")
+  seasonId String? @map("season_id") @db.Uuid
+  season Season? @relation(fields: [seasonId], references: [id], onDelete: NoAction, onUpdate: NoAction)
+
+  @@index([seasonId], map: "wastage_entries_season_idx")
+  @@map("wastage_entries")
+}
+
+/// Pieces made per size, as typed. Unique (entry_id, lower(size_label)) is an expression index. Append-only.
+model WastageEntryLine {
+  id        String       @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  entryId   String       @map("entry_id") @db.Uuid
+  sizeLabel String       @map("size_label")
+  position  Int
+  quantity  Int
+  entry     WastageEntry @relation(fields: [entryId], references: [id], onDelete: NoAction, onUpdate: NoAction)
+
+  @@map("wastage_entry_lines")
+}
+
+/// Finished items bought from another vendor into the godown: one vendor bill (IM-0001…).
+/// POSTED | REVERSED (CHECK constraint). Its lines post IMPORT_IN godown movements.
+model VendorImport {
+  id             String             @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  number         Int                @unique @default(autoincrement())
+  importDate     DateTime           @map("import_date") @db.Date
+  vendor         String
+  billNo         String?            @map("bill_no")
+  notes          String?
+  pieces         Int
+  amount         Decimal            @db.Decimal(14, 2)
+  status         String             @default("POSTED")
+  reversedAt     DateTime?          @map("reversed_at") @db.Timestamptz(6)
+  reversedById   String?            @map("reversed_by") @db.Uuid
+  reversalReason String?            @map("reversal_reason")
+  createdById    String             @map("created_by") @db.Uuid
+  createdAt      DateTime           @default(now()) @map("created_at") @db.Timestamptz(6)
+  createdBy      User               @relation("ImportCreatedBy", fields: [createdById], references: [id], onDelete: NoAction, onUpdate: NoAction)
+  reversedBy     User?              @relation("ImportReversedBy", fields: [reversedById], references: [id], onDelete: NoAction, onUpdate: NoAction)
+  lines          VendorImportLine[]
+  movements      GodownMovement[]
+
+  @@index([importDate(sort: Desc), number(sort: Desc)], map: "vendor_imports_date_idx")
+  seasonId String? @map("season_id") @db.Uuid
+  season Season? @relation(fields: [seasonId], references: [id], onDelete: NoAction, onUpdate: NoAction)
+
+  @@index([seasonId], map: "vendor_imports_season_idx")
+  @@map("vendor_imports")
+}
+
+/// One item and size bought, at the bought rate. Only article_id may change (item merge).
+model VendorImportLine {
+  id        String       @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  importId  String       @map("import_id") @db.Uuid
+  articleId String       @map("article_id") @db.Uuid
+  sizeLabel String       @map("size_label")
+  position  Int
+  quantity  Int
+  rate      Decimal      @db.Decimal(12, 2)
+  amount    Decimal      @db.Decimal(14, 2)
+  import    VendorImport @relation(fields: [importId], references: [id], onDelete: NoAction, onUpdate: NoAction)
+  article   Article      @relation(fields: [articleId], references: [id], onDelete: NoAction, onUpdate: NoAction)
+
+  @@index([importId], map: "vendor_import_lines_import_idx")
+  @@index([articleId], map: "vendor_import_lines_article_idx")
+  @@map("vendor_import_lines")
+}
+
+/// A season (Summer 2082…): a date range the admin starts and ends by hand. OPEN | CLOSED (CHECK).
+/// No two overlap (exclusion constraint) and only one is open (partial unique index). Once any season
+/// exists, a trigger on every dated table refuses rows dated in a closed season, a gap, or before
+/// the open season (see migration 20261126000000_seasons).
+model Season {
+  id          String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  number      Int       @unique @default(autoincrement())
+  name        String
+  startDate   DateTime  @map("start_date") @db.Date
+  endDate     DateTime? @map("end_date") @db.Date
+  status      String    @default("OPEN")
+  notes       String?
+  startedById String    @map("started_by") @db.Uuid
+  startedAt   DateTime  @default(now()) @map("started_at") @db.Timestamptz(6)
+  closedById  String?   @map("closed_by") @db.Uuid
+  closedAt    DateTime? @map("closed_at") @db.Timestamptz(6)
+  /// What the season closed with, saved when it ended (see seasons.ts closingFigures).
+  closing     Json?
+  startedBy   User      @relation("SeasonStartedBy", fields: [startedById], references: [id], onDelete: NoAction, onUpdate: NoAction)
+  closedBy    User?     @relation("SeasonClosedBy", fields: [closedById], references: [id], onDelete: NoAction, onUpdate: NoAction)
+
+  fabricInwards FabricInward[]
+  fabricMovements FabricMovement[]
+  productionLots ProductionLot[]
+  cuttingBatches CuttingBatch[]
+  cuttingMovements CuttingMovement[]
+  lotCosts LotCost[]
+  stitchingIssues StitchingIssue[]
+  stitchingReceipts StitchingReceipt[]
+  reworkResolutions ReworkResolution[]
+  wastageEntries WastageEntry[]
+  packingEntries PackingEntry[]
+  godownMovements GodownMovement[]
+  dispatches Dispatch[]
+  vendorImports VendorImport[]
+  karigarLedgerEntries KarigarLedgerEntry[]
+
+  @@map("seasons")
 }

@@ -1,6 +1,6 @@
 import { beforeEach, describe, expect, it } from "vitest";
 
-import { karigar, post, stitchedLot, today } from "../../test/fixtures";
+import { karigar, packingTeam, post, stitchedLot, today } from "../../test/fixtures";
 import { createUser, loggedInClient, resetDatabase, type TestClient } from "../../test/helpers";
 
 beforeEach(resetDatabase);
@@ -8,11 +8,12 @@ beforeEach(resetDatabase);
 /** A stitched lot with S 20, M 40, L 21 packed into the godown. */
 async function packed() {
   const lot = await stitchedLot();
-  const packer = await karigar(lot.owner, "Puja", "PACKER", 1);
+  const packer = await karigar(lot.owner, "Puja", "PACKING_STAFF", 1);
   const entry = (
     await post(lot.owner, "/api/v1/packing/entries", {
       lotId: lot.lotId,
-      packerId: packer,
+      teamId: await packingTeam(lot.owner, "Pack A", [packer]),
+      rate: 1,
       packDate: today,
       lines: [
         { sizeLabel: "S", quantity: 20 },
@@ -55,7 +56,7 @@ describe("godown stock", () => {
 
     expect(data.items).toHaveLength(1);
     expect(data.items[0]!.article.name).toBe("Polo");
-    expect(data.items[0]!.sizes).toEqual([
+    expect(data.items[0]!.sizes).toMatchObject([
       { size: "S", in: 20, out: 0, balance: 20 },
       { size: "M", in: 40, out: 0, balance: 40 },
       { size: "L", in: 21, out: 0, balance: 21 },
@@ -125,7 +126,7 @@ describe("adjustment", () => {
 
     const m = (await stockOf(owner)).items[0]!.sizes.find((size) => size.size === "M");
 
-    expect(m).toEqual({ size: "M", in: 41, out: 2, balance: 39 });
+    expect(m).toMatchObject({ size: "M", in: 41, out: 2, balance: 39 });
 
     const moves = (await owner.get("/api/v1/godown/movements?type=ADJUST_IN,ADJUST_OUT")).body.data;
 
@@ -174,9 +175,28 @@ describe("finished goods", () => {
     });
     expect(data.summary).toMatchObject({ lots: 1, cut: 84, good: 81, packed: 81, reject: 1 });
 
-    const items = (await owner.get("/api/v1/godown/finished-goods/items")).body.data.items;
+    // One row per item, every lot added together: the Godown list.
+    const stock = (await owner.get("/api/v1/godown/stock")).body.data;
 
-    expect(items[0]).toMatchObject({ articleName: "Polo", packed: 81, dispatched: 1, inStock: 80, lots: 1 });
+    expect(stock.items[0]).toMatchObject({
+      article: { name: "Polo" },
+      lots: 1,
+      cut: 84,
+      good: 81,
+      inProduction: 2,
+      toPack: 0,
+      packed: 81,
+      dispatched: 1,
+      balance: 80,
+    });
+    expect(stock.totals).toMatchObject({
+      inProduction: 2,
+      toPack: 0,
+      packed: 81,
+      imported: 0,
+      dispatched: 1,
+      balance: 80,
+    });
   });
 });
 

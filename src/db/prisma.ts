@@ -1,3 +1,5 @@
+import { AsyncLocalStorage } from "node:async_hooks";
+
 import { PrismaPg } from "@prisma/adapter-pg";
 
 import { env } from "../config/env";
@@ -25,8 +27,27 @@ export const prisma = new PrismaClient({
 /** The client or an interactive-transaction client, so repositories can join a transaction. */
 export type Db = PrismaClient | Prisma.TransactionClient;
 
-export function transaction<T>(fn: (tx: Prisma.TransactionClient) => Promise<T>): Promise<T> {
-  return prisma.$transaction(fn, { maxWait: 10_000, timeout: 20_000 });
+// Work to run once the current transaction has committed (and not at all if it rolls back).
+const commitHooks = new AsyncLocalStorage<(() => void)[]>();
+
+export async function transaction<T>(fn: (tx: Prisma.TransactionClient) => Promise<T>): Promise<T> {
+  const hooks: (() => void)[] = [];
+  const result = await commitHooks.run(hooks, () => prisma.$transaction(fn, { maxWait: 10_000, timeout: 20_000 }));
+
+  for (const hook of hooks) hook();
+
+  return result;
+}
+
+/**
+ * Runs `fn` after the surrounding transaction commits, or now outside one. For caches: clearing
+ * one before the commit lets a request in between re-read (and re-cache) the old rows.
+ */
+export function afterCommit(fn: () => void): void {
+  const hooks = commitHooks.getStore();
+
+  if (hooks) hooks.push(fn);
+  else fn();
 }
 
 /** A unique constraint rejected the write (e.g. a duplicate email or fabric code). */

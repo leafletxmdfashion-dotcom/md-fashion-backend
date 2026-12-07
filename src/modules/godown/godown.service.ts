@@ -1,7 +1,9 @@
 import { prisma, Prisma, transaction } from "../../db/prisma";
-import { factoryToday } from "../../lib/business-date";
+import { FACTORY_TIME_ZONE, factoryToday, monthAt } from "../../lib/business-date";
+import type { Calendar } from "../../lib/calendar";
 import { AppError, ErrorCode, errors } from "../../lib/errors";
 import { columnFilters, contains, orderBy, page, where } from "../../lib/list-query";
+import { activeAtSeason, throughSeason } from "../../lib/season-query";
 import { compareSizes } from "../../lib/sizes";
 import { recordAudit } from "../audit/audit.service";
 import type { AuthContext, ClientMeta } from "../sessions/session.types";
@@ -26,6 +28,8 @@ type Tx = Prisma.TransactionClient;
 
 export const dispatchNumber = (number: number) => `DS-${String(number).padStart(4, "0")}`;
 
+export const importNumber = (number: number) => `IM-${String(number).padStart(4, "0")}`;
+
 const pcs = (count: number) => `${count.toLocaleString("en-IN")} piece${count === 1 ? "" : "s"}`;
 
 function fieldError(path: string, message: string): AppError {
@@ -44,8 +48,8 @@ function numberOf(text: string, prefix: string): number | null {
 
 /** Net pieces in and out per item and size: reversals cancel what they undo. */
 const NET = Prisma.raw(`
-  COALESCE(sum(m.qty_in) FILTER (WHERE m.type IN ('PACKED_IN', 'ADJUST_IN')), 0)
-    - COALESCE(sum(m.qty_out) FILTER (WHERE m.type = 'PACKING_REVERSAL'), 0)`);
+  COALESCE(sum(m.qty_in) FILTER (WHERE m.type IN ('PACKED_IN', 'ADJUST_IN', 'IMPORT_IN')), 0)
+    - COALESCE(sum(m.qty_out) FILTER (WHERE m.type IN ('PACKING_REVERSAL', 'IMPORT_REVERSAL')), 0)`);
 
 const NET_OUT = Prisma.raw(`
   COALESCE(sum(m.qty_out) FILTER (WHERE m.type IN ('DISPATCH', 'ADJUST_OUT')), 0)
@@ -54,8 +58,7 @@ const NET_OUT = Prisma.raw(`
 /** Per lot: cut, waiting for stitching, with teams, Good, rejected, rework pending and packed. */
 const LOT_FLOW = Prisma.sql`
   WITH cut AS (
-    SELECT o.lot_id, sum(o.accepted_quantity)::int AS cut, sum(o.available_for_stitching)::int AS unissued
-    FROM cutting_outputs o JOIN cutting_batches b ON b.id = o.batch_id AND b.status = 'FINALIZED' GROUP BY 1
+    SELECT lot_id, sum(made)::int AS cut, sum(unissued)::int AS unissued FROM lot_made_pieces GROUP BY 1
   ), iss AS (
     SELECT i.lot_id, sum(l.quantity - l.received)::int AS wip
     FROM stitching_issue_lines l JOIN stitching_issues i ON i.id = l.issue_id AND i.status = 'POSTED' GROUP BY 1
@@ -80,6 +83,47 @@ const LOT_FLOW = Prisma.sql`
   LEFT JOIN rw ON rw.lot_id = c.lot_id
   LEFT JOIN pk ON pk.lot_id = c.lot_id`;
 
+/** Rebuild production at the cutoff; live projections change when later work is reversed. */
+function historicalLotFlow(asOf: string, seasonId?: string) {
+  const active = seasonId
+    ? activeAtSeason("reversed_at", seasonId)
+    : Prisma.sql`(reversed_at IS NULL OR (reversed_at AT TIME ZONE ${FACTORY_TIME_ZONE})::date > ${asOf}::date)`;
+  const finalized = seasonId
+    ? Prisma.sql`b.finalized_at <= COALESCE((SELECT closed_at FROM seasons WHERE id = ${seasonId}::uuid), 'infinity'::timestamptz)`
+    : Prisma.sql`(b.finalized_at AT TIME ZONE ${FACTORY_TIME_ZONE})::date <= ${asOf}::date`;
+  return Prisma.sql`
+    WITH moves AS (
+      SELECT o.lot_id, b.cutting_date AS day, b.season_id, b.reversed_at,
+             o.accepted_quantity AS made, 0 AS issued, 0 AS received, 0 AS good, 0 AS reject,
+             0 AS rework, 0 AS resolved, 0 AS recovered, 0 AS failed, 0 AS packed
+      FROM cutting_outputs o JOIN cutting_batches b ON b.id = o.batch_id
+      WHERE b.status IN ('FINALIZED', 'REVERSED') AND ${finalized}
+      UNION ALL
+      SELECT e.lot_id, e.entry_date, e.season_id, e.reversed_at, l.quantity, 0, 0, 0, 0, 0, 0, 0, 0, 0
+      FROM wastage_entry_lines l JOIN wastage_entries e ON e.id = l.entry_id
+      UNION ALL
+      SELECT i.lot_id, i.issue_date, i.season_id, i.reversed_at, 0, il.quantity, 0, 0, 0, 0, 0, 0, 0, 0
+      FROM stitching_issue_lines il JOIN stitching_issues i ON i.id = il.issue_id
+      UNION ALL
+      SELECT r.lot_id, r.receipt_date, r.season_id, r.reversed_at, 0, 0, rl.received, rl.good, rl.reject, rl.rework, 0, 0, 0, 0
+      FROM stitching_receipt_lines rl JOIN stitching_receipts r ON r.id = rl.receipt_id
+      UNION ALL
+      SELECT ri.lot_id, rr.resolved_on, rr.season_id, r.reversed_at, 0, 0, 0, 0, 0, 0,
+             rr.recovered + rr.failed, rr.recovered, rr.failed, 0
+      FROM rework_resolutions rr JOIN rework_items ri ON ri.id = rr.rework_id
+      JOIN stitching_receipts r ON r.id = ri.receipt_id
+      UNION ALL
+      SELECT e.lot_id, e.pack_date, e.season_id, e.reversed_at, 0, 0, 0, 0, 0, 0, 0, 0, 0, e.pieces
+      FROM packing_entries e
+    )
+    SELECT lot_id, sum(made)::int AS cut, sum(made - issued)::int AS unissued,
+           sum(issued - received)::int AS wip, sum(good + recovered)::int AS good,
+           sum(reject + failed)::int AS reject, sum(rework - resolved)::int AS rework,
+           sum(packed)::int AS packed, max(day) FILTER (WHERE packed > 0) AS last_packed
+    FROM moves WHERE day <= ${asOf}::date AND ${throughSeason("season_id", seasonId)} AND ${active}
+    GROUP BY lot_id`;
+}
+
 /**
  * Locks the stock rows of these item sizes, in a fixed order, and returns their balances.
  * Missing rows are created at zero first, so even a size's first movement is serialized.
@@ -102,33 +146,219 @@ export async function lockStock(tx: Tx, keys: { articleId: string; sizeLabel: st
   return new Map(rows.map((row) => [`${row.article_id}|${row.size_label}`, row.balance]));
 }
 
+/**
+ * Each size as the item already spells it ("xl" → "XL"), so pieces added from outside cutting
+ * (imports, wastage) join the item's existing stock rather than starting a look-alike size.
+ * Godown stock is preferred, then the sizes of the item's lots; an unknown size stays as typed.
+ */
+export async function itemSizeLabels(tx: Tx, keys: { articleId: string; sizeLabel: string }[]): Promise<string[]> {
+  const articleIds = [...new Set(keys.map((key) => key.articleId))];
+  const rows = await tx.$queryRaw<{ article_id: string; size_label: string }[]>`
+    SELECT article_id, size_label FROM (
+      SELECT article_id, size_label, 0 AS rank, balance FROM godown_stock WHERE article_id = ANY(${articleIds}::uuid[])
+      UNION ALL
+      SELECT l.article_id, m.size_label, 1 AS rank, 0 AS balance FROM lot_made_pieces m
+      JOIN production_lots l ON l.id = m.lot_id WHERE l.article_id = ANY(${articleIds}::uuid[])
+    ) s ORDER BY rank, balance DESC, size_label`;
+  const known = new Map<string, string>();
+
+  for (const row of rows) {
+    const key = `${row.article_id}|${row.size_label.trim().toLowerCase()}`;
+
+    if (!known.has(key)) known.set(key, row.size_label);
+  }
+
+  return keys.map((key) => known.get(`${key.articleId}|${key.sizeLabel.trim().toLowerCase()}`) ?? key.sizeLabel);
+}
+
+/** What one item size in the godown is worth at cost. */
+export interface SizeValue {
+  articleId: string;
+  sizeLabel: string;
+  balance: number;
+  /** Weighted average cost per piece; null when nothing that came in carries a cost (counted in only). */
+  avgCost: string | null;
+  /** balance × average cost, rounded to the paisa; null with no average. */
+  value: string | null;
+  /** Some lot behind it is not completed yet: its cost per piece can still move. */
+  provisional: boolean;
+}
+
+/**
+ * Godown stock at cost, per item and size: the weighted average of what came in. A packed piece
+ * costs its lot's cost per packed piece (every cost booked on the lot ÷ pieces packed, as on the
+ * Costing page, so the whole lot's cost lands on its packed pieces); an imported piece costs its
+ * bill rate. Reversed packing and imports drop out. Counted-in pieces take the same average, and
+ * pieces sent out leave at it, so value = pieces in stock × average.
+ */
+export async function stockValues(articleIds?: string[], asOf?: string, seasonId?: string): Promise<Map<string, SizeValue>> {
+  if (articleIds?.length === 0) return new Map();
+
+  // As of a day: only what came in by then, and the balance the ledger had then.
+  const packedBy = asOf ? Prisma.sql`AND pe.pack_date <= ${asOf}::date AND ${throughSeason("pe.season_id", seasonId)}` : Prisma.empty;
+  const boughtBy = asOf ? Prisma.sql`AND v.import_date <= ${asOf}::date AND ${throughSeason("v.season_id", seasonId)}` : Prisma.empty;
+  const stock = asOf
+    ? Prisma.sql`(SELECT article_id, size_label, sum(qty_in - qty_out)::int AS balance FROM godown_movements
+                  WHERE movement_date <= ${asOf}::date AND ${throughSeason("season_id", seasonId)} GROUP BY 1, 2)`
+    : Prisma.sql`godown_stock`;
+
+  const only = articleIds
+    ? Prisma.sql`WHERE s.article_id IN (${Prisma.join(articleIds.map((id) => Prisma.sql`${id}::uuid`))})`
+    : Prisma.empty;
+
+  const rows = await prisma.$queryRaw<
+    {
+      article_id: string;
+      size_label: string;
+      balance: number;
+      qty_in: string;
+      value_in: string;
+      provisional: boolean;
+    }[]
+  >`
+    WITH lot AS (
+      SELECT l.id, l.status,
+             COALESCE((SELECT sum(amount) FROM lot_costs WHERE lot_id = l.id ${asOf ? Prisma.sql`AND entry_date <= ${asOf}::date AND ${throughSeason("season_id", seasonId)}` : Prisma.empty}), 0) AS total,
+             (SELECT sum(pieces) FROM packing_entries WHERE lot_id = l.id AND ${activeAtSeason("reversed_at", seasonId)} ${asOf ? Prisma.sql`AND pack_date <= ${asOf}::date AND ${throughSeason("season_id", seasonId)}` : Prisma.empty}) AS packed
+      FROM production_lots l
+    ), made AS (
+      SELECT gm.article_id, pl.size_label, sum(pl.quantity) AS qty,
+             sum(pl.quantity * lot.total / lot.packed) AS value, bool_or(lot.status <> 'COMPLETED') AS provisional
+      FROM packing_lines pl
+      JOIN packing_entries pe ON pe.id = pl.entry_id AND ${activeAtSeason("pe.reversed_at", seasonId)} ${packedBy}
+      JOIN lot ON lot.id = pe.lot_id
+      -- The item the pieces were packed in as (an item merge moves it), from the godown ledger.
+      JOIN LATERAL (SELECT article_id FROM godown_movements
+                    WHERE packing_entry_id = pe.id AND type = 'PACKED_IN' AND size_label = pl.size_label LIMIT 1) gm ON true
+      GROUP BY 1, 2
+    ), bought AS (
+      SELECT il.article_id, il.size_label, sum(il.quantity) AS qty, sum(il.amount) AS value
+      FROM vendor_import_lines il JOIN vendor_imports v ON v.id = il.import_id AND ${activeAtSeason("v.reversed_at", seasonId)} ${boughtBy}
+      GROUP BY 1, 2
+    )
+    SELECT s.article_id, s.size_label, s.balance,
+           (COALESCE(m.qty, 0) + COALESCE(b.qty, 0))::text AS qty_in,
+           (COALESCE(m.value, 0) + COALESCE(b.value, 0))::text AS value_in,
+           COALESCE(m.provisional, false) AS provisional
+    FROM ${stock} s
+    LEFT JOIN made m ON m.article_id = s.article_id AND m.size_label = s.size_label
+    LEFT JOIN bought b ON b.article_id = s.article_id AND b.size_label = s.size_label
+    ${only}`;
+
+  return new Map(
+    rows.map((row) => {
+      const qty = new Prisma.Decimal(row.qty_in);
+      const valueIn = new Prisma.Decimal(row.value_in);
+      const priced = qty.gt(0);
+
+      return [
+        `${row.article_id}|${row.size_label}`,
+        {
+          articleId: row.article_id,
+          sizeLabel: row.size_label,
+          balance: row.balance,
+          avgCost: priced ? valueIn.dividedBy(qty).toDecimalPlaces(2).toFixed(2) : null,
+          // Multiply before dividing, then round once: the value is exact to the paisa.
+          value: priced
+            ? valueIn.times(row.balance).dividedBy(qty).toDecimalPlaces(2, Prisma.Decimal.ROUND_HALF_UP).toFixed(2)
+            : null,
+          provisional: row.provisional,
+        },
+      ];
+    }),
+  );
+}
+
 export const godownService = {
-  /** Stock per item, with each size's net in, out and balance. */
-  async stock(query: StockQuery) {
-    const clauses: Prisma.Sql[] = [];
+  /**
+   * Every item (design) with lots or godown stock, all its lots added together: how many are
+   * still in production, waiting to pack, packed, dispatched and in the godown, with each
+   * size's net in, out and balance. The Godown screen lists these; one item opens its page.
+   */
+  /** Stock per item, with this month's in and out (the month in the user's calendar). */
+  async stock(query: StockQuery, calendar: Calendar = "AD") {
+    const asOf = query.asOf;
+    // As of a past day: items that had godown stock moving by then.
+    const clauses: Prisma.Sql[] = [
+      asOf ? Prisma.sql`s.article_id IS NOT NULL` : Prisma.sql`(f.article_id IS NOT NULL OR s.article_id IS NOT NULL)`,
+    ];
+    const movedBy = asOf ? Prisma.sql`WHERE m.movement_date <= ${asOf}::date AND ${throughSeason("m.season_id", query.seasonId)}` : Prisma.empty;
 
     if (query.search) clauses.push(Prisma.sql`a.search_text LIKE ${contains(query.search)}`);
 
     if (query.articleId) clauses.push(Prisma.sql`a.id = ${query.articleId}::uuid`);
 
-    const having = query.inStock === "true" ? Prisma.sql`HAVING sum(s.balance) > 0` : Prisma.empty;
-    const month = factoryToday().slice(0, 7) + "-01";
+    if (query.inStock === "true") clauses.push(Prisma.sql`COALESCE(s.balance, 0) > 0`);
+
+    const end = asOf ?? factoryToday();
+    const month = query.from ?? monthAt(calendar, end).from;
 
     const items = Prisma.sql`
-      SELECT a.id, a.code, a.name, sum(s.balance)::int AS balance, max(s.last_movement_at) AS last_movement_at
-      FROM godown_stock s JOIN articles a ON a.id = s.article_id ${where(clauses)}
-      GROUP BY a.id ${having}`;
+      WITH f AS (
+        SELECT l.article_id, count(*)::int AS lots, sum(x.cut)::int AS cut, sum(x.good)::int AS good,
+               sum(x.reject)::int AS reject, sum(x.packed)::int AS packed,
+               sum(x.unissued + x.wip + x.rework)::int AS in_production
+        FROM (${asOf ? historicalLotFlow(asOf, query.seasonId) : LOT_FLOW}) x
+        JOIN production_lots l ON l.id = x.lot_id ${asOf ? Prisma.empty : Prisma.sql`AND l.status <> 'CANCELLED'`} GROUP BY 1
+      ), mv AS (
+        SELECT m.article_id, (${NET_OUT})::int AS out,
+               (COALESCE(sum(m.qty_out) FILTER (WHERE m.type = 'DISPATCH'), 0)
+                 - COALESCE(sum(m.qty_in) FILTER (WHERE m.type = 'DISPATCH_REVERSAL'), 0))::int AS dispatched,
+               (COALESCE(sum(m.qty_in) FILTER (WHERE m.type = 'IMPORT_IN'), 0)
+                 - COALESCE(sum(m.qty_out) FILTER (WHERE m.type = 'IMPORT_REVERSAL'), 0))::int AS imported
+        FROM godown_movements m ${movedBy} GROUP BY 1
+      ), s AS (
+        ${
+          asOf
+            ? Prisma.sql`SELECT m.article_id, sum(m.qty_in - m.qty_out)::int AS balance, max(m.created_at) AS last_movement_at
+                         FROM godown_movements m ${movedBy} GROUP BY 1`
+            : Prisma.sql`SELECT article_id, sum(balance)::int AS balance, max(last_movement_at) AS last_movement_at
+                         FROM godown_stock GROUP BY 1`
+        }
+      )
+      SELECT a.id, a.code, a.name, COALESCE(f.lots, 0) AS lots, COALESCE(f.cut, 0) AS cut,
+             COALESCE(f.good, 0) AS good, COALESCE(f.reject, 0) AS reject, COALESCE(f.packed, 0) AS packed,
+             COALESCE(f.in_production, 0) AS in_production, COALESCE(mv.dispatched, 0) AS dispatched,
+             COALESCE(mv.imported, 0) AS imported,
+             COALESCE(s.balance, 0) AS balance, s.last_movement_at
+      FROM articles a
+      LEFT JOIN f ON f.article_id = a.id
+      LEFT JOIN mv ON mv.article_id = a.id
+      LEFT JOIN s ON s.article_id = a.id
+      ${where(clauses)}`;
 
     const [rows, [count], [summary]] = await Promise.all([
-      prisma.$queryRaw<{ id: string; code: string; name: string; balance: number; last_movement_at: Date }[]>`
-        ${items} ORDER BY a.name, a.code ${page(query)}`,
+      prisma.$queryRaw<
+        {
+          id: string;
+          code: string;
+          name: string;
+          lots: number;
+          cut: number;
+          good: number;
+          reject: number;
+          packed: number;
+          in_production: number;
+          dispatched: number;
+          imported: number;
+          balance: number;
+          last_movement_at: Date | null;
+        }[]
+      >`${items} ORDER BY a.name, a.code ${page(query)}`,
       prisma.$queryRaw<{ total: number }[]>`SELECT count(*)::int AS total FROM (${items}) i`,
       prisma.$queryRaw<{ items: number; pieces: number; sizes: number; in_month: number; out_month: number }[]>`
-        SELECT (SELECT count(DISTINCT article_id)::int FROM godown_stock WHERE balance > 0) AS items,
-               (SELECT COALESCE(sum(balance), 0)::int FROM godown_stock) AS pieces,
-               (SELECT count(*)::int FROM godown_stock WHERE balance > 0) AS sizes,
+        WITH g AS (${
+          asOf
+            ? Prisma.sql`SELECT article_id, size_label, sum(qty_in - qty_out) AS balance FROM godown_movements
+                         WHERE movement_date <= ${asOf}::date AND ${throughSeason("season_id", query.seasonId)} GROUP BY 1, 2`
+            : Prisma.sql`SELECT article_id, size_label, balance FROM godown_stock`
+        })
+        SELECT (SELECT count(DISTINCT article_id)::int FROM g WHERE balance > 0) AS items,
+               (SELECT COALESCE(sum(balance), 0)::int FROM g) AS pieces,
+               (SELECT count(*)::int FROM g WHERE balance > 0) AS sizes,
                (${NET})::int AS in_month, (${NET_OUT})::int AS out_month
-        FROM godown_movements m WHERE m.movement_date >= ${month}::date`,
+        FROM godown_movements m WHERE m.movement_date BETWEEN ${month}::date AND ${end}::date
+        ${query.seasonId ? Prisma.sql`AND m.season_id = ${query.seasonId}::uuid` : Prisma.empty}`,
     ]);
 
     const sizes = rows.length
@@ -136,22 +366,62 @@ export const godownService = {
           SELECT m.article_id, m.size_label, (${NET})::int AS in, (${NET_OUT})::int AS out,
                  (sum(m.qty_in) - sum(m.qty_out))::int AS balance
           FROM godown_movements m WHERE m.article_id IN (${Prisma.join(rows.map((row) => Prisma.sql`${row.id}::uuid`))})
+          ${asOf ? Prisma.sql`AND m.movement_date <= ${asOf}::date AND ${throughSeason("m.season_id", query.seasonId)}` : Prisma.empty}
           GROUP BY 1, 2`
       : [];
+    const values = await stockValues(
+      rows.map((row) => row.id),
+      asOf,
+      query.seasonId,
+    );
 
     return {
       items: rows.map((row) => {
         const own = sizes
           .filter((size) => size.article_id === row.id)
           .sort((a, b) => compareSizes(a.size_label, b.size_label))
-          .map((size) => ({ size: size.size_label, in: size.in, out: size.out, balance: size.balance }));
+          .map((size) => {
+            const cost = values.get(`${row.id}|${size.size_label}`);
+
+            return {
+              size: size.size_label,
+              in: size.in,
+              out: size.out,
+              balance: size.balance,
+              avgCost: cost?.avgCost ?? null,
+              value: size.balance === 0 ? "0.00" : (cost?.value ?? null),
+            };
+          });
+        const priced = own.filter((size) => size.value !== null);
+        // Null when no size has a cost to go by (only counted in), or once the route hides money.
+        const value =
+          priced.length > 0
+            ? priced.reduce((sum, size) => sum.plus(size.value ?? 0), new Prisma.Decimal(0)).toFixed(2)
+            : null;
 
         return {
           article: { id: row.id, code: row.code, name: row.name },
           sizes: own,
+          lots: row.lots,
+          cut: row.cut,
+          good: row.good,
+          reject: row.reject,
+          inProduction: row.in_production,
+          /** Good pieces not packed yet. */
+          toPack: Math.max(0, row.good - row.packed),
+          packed: row.packed,
+          /** Pieces bought from other vendors (net of reversed imports). */
+          imported: row.imported,
+          dispatched: row.dispatched,
           in: own.reduce((sum, size) => sum + size.in, 0),
           out: own.reduce((sum, size) => sum + size.out, 0),
           balance: row.balance,
+          /** Stock at cost: the sum of its sizes' values (each to the paisa). */
+          value,
+          /** Pieces in stock with no cost to value them at (only ever counted in). */
+          unvalued: own.filter((size) => size.value === null).reduce((sum, size) => sum + size.balance, 0),
+          /** A lot behind its cost is still open, so the value can still move. */
+          provisional: own.some((size) => size.balance > 0 && values.get(`${row.id}|${size.size}`)?.provisional),
           lastMovementAt: row.last_movement_at,
         };
       }),
@@ -172,7 +442,7 @@ export const godownService = {
     if (query.search) {
       const pattern = contains(query.search);
 
-      clauses.push(Prisma.sql`(a.search_text LIKE ${pattern} OR lower(COALESCE(d.party, '')) LIKE ${pattern}
+      clauses.push(Prisma.sql`(a.search_text LIKE ${pattern} OR lower(COALESCE(d.party, vi.vendor, '')) LIKE ${pattern}
         OR lower(COALESCE(l.lot_number, '')) LIKE ${pattern} OR lower(COALESCE(m.reason, '')) LIKE ${pattern})`);
     }
 
@@ -185,7 +455,8 @@ export const godownService = {
       JOIN users u ON u.id = m.created_by
       LEFT JOIN production_lots l ON l.id = m.lot_id
       LEFT JOIN packing_entries pe ON pe.id = m.packing_entry_id
-      LEFT JOIN dispatches d ON d.id = m.dispatch_id`;
+      LEFT JOIN dispatches d ON d.id = m.dispatch_id
+      LEFT JOIN vendor_imports vi ON vi.id = m.import_id`;
 
     const [rows, [summary]] = await Promise.all([
       prisma.$queryRaw<
@@ -205,13 +476,17 @@ export const godownService = {
           dispatch_id: string | null;
           dispatch_number: number | null;
           party: string | null;
+          import_id: string | null;
+          import_number: number | null;
+          vendor: string | null;
           reason: string | null;
           created_by: string;
         }[]
       >`
         SELECT m.id, m.movement_date::text AS movement_date, m.type, a.id AS article_id, a.name AS article_name,
                a.code AS article_code, m.size_label, m.qty_in, m.qty_out, l.lot_number, pe.number AS packing_number,
-               pe.packer_name, d.id AS dispatch_id, d.number AS dispatch_number, d.party, m.reason, u.name AS created_by
+               pe.packer_name, d.id AS dispatch_id, d.number AS dispatch_number, d.party, vi.id AS import_id,
+               vi.number AS import_number, vi.vendor, m.reason, u.name AS created_by
         ${from} ${filter} ${orderBy(MOVEMENT_COLUMNS, query, "m.movement_date DESC", "m.seq DESC")} ${page(query)}`,
       prisma.$queryRaw<{ total: number; in: number; out: number }[]>`
         SELECT count(*)::int AS total, COALESCE(sum(m.qty_in), 0)::int AS in, COALESCE(sum(m.qty_out), 0)::int AS out
@@ -233,8 +508,11 @@ export const godownService = {
             ? `PK-${String(row.packing_number).padStart(4, "0")}${row.packer_name ? ` · ${row.packer_name}` : ""}`
             : row.dispatch_number !== null
               ? `${dispatchNumber(row.dispatch_number)} · ${row.party}`
-              : null,
+              : row.import_number !== null
+                ? `${importNumber(row.import_number)} · ${row.vendor}`
+                : null,
         dispatchId: row.dispatch_id,
+        importId: row.import_id,
         reason: row.reason,
         createdBy: row.created_by,
       })),
@@ -575,60 +853,6 @@ export const godownService = {
         toPack: summary!.to_pack,
         inProduction: summary!.in_production,
       },
-    };
-  },
-
-  /** Finished goods per item: lots, cut, Good, packed, dispatched and in stock. */
-  async finishedItems(search: string | undefined) {
-    const filter = search ? Prisma.sql`AND a.search_text LIKE ${contains(search)}` : Prisma.empty;
-
-    const rows = await prisma.$queryRaw<
-      {
-        id: string;
-        code: string;
-        name: string;
-        lots: number;
-        cut: number;
-        good: number;
-        reject: number;
-        packed: number;
-        dispatched: number;
-        in_stock: number;
-      }[]
-    >`
-      WITH flow AS (
-        SELECT l.article_id, count(*)::int AS lots, sum(x.cut)::int AS cut, sum(x.good)::int AS good,
-               sum(x.reject)::int AS reject, sum(x.packed)::int AS packed
-        FROM (${LOT_FLOW}) x JOIN production_lots l ON l.id = x.lot_id GROUP BY 1
-      ), moved AS (
-        SELECT m.article_id, (${NET_OUT})::int AS out,
-               (COALESCE(sum(m.qty_out) FILTER (WHERE m.type = 'DISPATCH'), 0)
-                 - COALESCE(sum(m.qty_in) FILTER (WHERE m.type = 'DISPATCH_REVERSAL'), 0))::int AS dispatched
-        FROM godown_movements m GROUP BY 1
-      ), stock AS (SELECT article_id, sum(balance)::int AS in_stock FROM godown_stock GROUP BY 1)
-      SELECT a.id, a.code, a.name, COALESCE(f.lots, 0) AS lots, COALESCE(f.cut, 0) AS cut, COALESCE(f.good, 0) AS good,
-             COALESCE(f.reject, 0) AS reject, COALESCE(f.packed, 0) AS packed,
-             COALESCE(mv.dispatched, 0) AS dispatched, COALESCE(s.in_stock, 0) AS in_stock
-      FROM articles a
-      LEFT JOIN flow f ON f.article_id = a.id
-      LEFT JOIN moved mv ON mv.article_id = a.id
-      LEFT JOIN stock s ON s.article_id = a.id
-      WHERE (f.article_id IS NOT NULL OR s.article_id IS NOT NULL) ${filter}
-      ORDER BY a.name`;
-
-    return {
-      items: rows.map((row) => ({
-        id: row.id,
-        code: row.code,
-        articleName: row.name,
-        lots: row.lots,
-        cut: row.cut,
-        good: row.good,
-        reject: row.reject,
-        packed: row.packed,
-        dispatched: row.dispatched,
-        inStock: row.in_stock,
-      })),
     };
   },
 };

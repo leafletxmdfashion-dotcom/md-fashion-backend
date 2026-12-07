@@ -2,7 +2,7 @@ import { Router, type Request, type RequestHandler } from "express";
 import { z } from "zod";
 
 import { allRows, day, docNumber, EXPORT_MAX, sendCsv } from "../../lib/csv-export";
-import { actorOf, clientMeta } from "../../lib/request";
+import { actorOf, calendarOf, can, clientMeta } from "../../lib/request";
 import { queryRows, rowQueryFields, type RowQuery, type RowSpecs } from "../../lib/row-query";
 import { requireAuth } from "../auth/auth.middleware";
 import { requirePermission } from "../permissions/permission.middleware";
@@ -23,7 +23,6 @@ import { godownService } from "./godown.service";
 const idOf = (req: Request) => idParamsSchema.parse(req.params).id;
 
 type StockItem = Awaited<ReturnType<typeof godownService.stock>>["items"][number];
-type FinishedItem = Awaited<ReturnType<typeof godownService.finishedItems>>["items"][number];
 
 const MOVEMENT_LABEL: Record<string, string> = {
   PACKED_IN: "Packed in",
@@ -32,6 +31,8 @@ const MOVEMENT_LABEL: Record<string, string> = {
   DISPATCH_REVERSAL: "Dispatch reversed",
   ADJUST_IN: "Count: added",
   ADJUST_OUT: "Count: removed",
+  IMPORT_IN: "Imported",
+  IMPORT_REVERSAL: "Import reversed",
 };
 
 const STAGE_LABEL: Record<string, string> = { production: "In production", packing: "To pack", done: "Finished" };
@@ -49,49 +50,61 @@ const STOCK_SPECS: RowSpecs<StockItem> = {
         .map((size) => ` ${size.size} `)
         .join(""),
   },
+  lots: { type: "number", value: (row) => row.lots },
+  inProduction: { type: "number", value: (row) => row.inProduction },
+  toPack: { type: "number", value: (row) => row.toPack },
+  packed: { type: "number", value: (row) => row.packed },
+  imported: { type: "number", value: (row) => row.imported },
   in: { type: "number", value: (row) => row.in },
   out: { type: "number", value: (row) => row.out },
+  dispatched: { type: "number", value: (row) => row.dispatched },
   balance: { type: "number", value: (row) => row.balance },
+  value: { type: "number", value: (row) => (row.value === null ? 0 : Number(row.value)) },
   lastMovement: { type: "date", value: (row) => day(row.lastMovementAt) },
 };
 const stockQuerySchema = z.object({
   articleId: z.uuid().optional(),
-  // "true": only items with pieces; left out: every item that ever had stock.
+  // "true": only items with pieces in the godown; left out: every item with lots or stock.
   inStock: z.enum(["true", "false"]).optional(),
+  /** Stock as it stood at the end of this day (a past season's close). */
+  asOf: z.iso.date().optional(),
+  seasonId: z.uuid().optional(),
+  /** Start of the period the in/out summary covers. */
+  from: z.iso.date().optional(),
   ...rowQueryFields(STOCK_SPECS),
 });
 const stockHaystack = (row: StockItem) =>
   [row.article.name, row.article.code, ...inStockSizes(row).map((size) => size.size)].join(" ");
 
-const ITEM_SPECS: RowSpecs<FinishedItem> = {
-  item: { type: "text", value: (row) => `${row.articleName} ${row.code}` },
-  lots: { type: "number", value: (row) => row.lots },
-  cut: { type: "number", value: (row) => row.cut },
-  good: { type: "number", value: (row) => row.good },
-  reject: { type: "number", value: (row) => row.reject },
-  packed: { type: "number", value: (row) => row.packed },
-  dispatched: { type: "number", value: (row) => row.dispatched },
-  inStock: { type: "number", value: (row) => row.inStock },
-};
-const itemQuerySchema = z.object(rowQueryFields(ITEM_SPECS));
-
 async function stockRows(req: Request) {
   // SAFETY: column params are validated by the schema; their keys are dynamic.
-  const query = stockQuerySchema.parse(req.query) as RowQuery & { articleId?: string; inStock?: "true" | "false" };
+  const query = stockQuerySchema.parse(req.query) as RowQuery & {
+    articleId?: string;
+    inStock?: "true" | "false";
+    asOf?: string;
+    seasonId?: string;
+    from?: string;
+  };
   const data = await godownService.stock({
     articleId: query.articleId,
     inStock: query.inStock,
+    asOf: query.asOf,
+    seasonId: query.seasonId,
+    from: query.from,
     page: 1,
     pageSize: EXPORT_MAX + 1,
-  });
-  return { ...queryRows(data.items, STOCK_SPECS, query, stockHaystack), summary: data.summary };
-}
+  }, calendarOf(req));
+  // Stock at cost is money: without costing.view it is never sent, nor sortable.
+  const items = can(req, "costing.view")
+    ? data.items
+    : data.items.map((item) => ({
+        ...item,
+        value: null,
+        provisional: false,
+        sizes: item.sizes.map((size) => ({ ...size, avgCost: null, value: null })),
+      }));
 
-async function itemRows(req: Request) {
-  // SAFETY: column params are validated by the schema; their keys are dynamic.
-  const query = itemQuerySchema.parse(req.query) as RowQuery;
-  const { items } = await godownService.finishedItems(undefined);
-  return queryRows(items, ITEM_SPECS, query, (row) => `${row.articleName} ${row.code}`);
+  return { ...queryRows(items, STOCK_SPECS, query, stockHaystack), summary: data.summary };
 }
 
 export function godownRoutes(): Router {
@@ -103,13 +116,35 @@ export function godownRoutes(): Router {
   const manage = requirePermission("godown.manage");
 
   router.get("/stock", view, (async (req, res) => {
-    const { page, total, summary } = await stockRows(req);
+    const { matching, page, total, summary } = await stockRows(req);
+    const sum = (key: "inProduction" | "toPack" | "packed" | "imported" | "dispatched" | "balance") =>
+      matching.reduce((acc, row) => acc + row[key], 0);
 
-    res.json({ success: true, data: { items: page, total, summary } });
+    res.json({
+      success: true,
+      data: {
+        items: page,
+        total,
+        summary,
+        totals: {
+          inProduction: sum("inProduction"),
+          toPack: sum("toPack"),
+          packed: sum("packed"),
+          imported: sum("imported"),
+          dispatched: sum("dispatched"),
+          balance: sum("balance"),
+          /** Stock at cost of the matching items; null without costing.view. */
+          value: can(req, "costing.view")
+            ? matching.reduce((acc, row) => acc + Math.round(Number(row.value ?? 0) * 100), 0) / 100
+            : null,
+        },
+      },
+    });
   }) satisfies RequestHandler);
 
   router.get("/stock/export", view, (async (req, res) => {
     const { matching } = await stockRows(req);
+    const historical = typeof req.query.asOf === "string";
 
     sendCsv(
       req,
@@ -125,9 +160,23 @@ export function godownRoutes(): Router {
               .map((size) => `${size.size} ${size.balance}`)
               .join(", "),
         },
+        ...(!historical ? [
+          { header: "Lots", value: (row: StockItem) => row.lots },
+          { header: "Cut", value: (row: StockItem) => row.cut },
+          { header: "In production", value: (row: StockItem) => row.inProduction },
+          { header: "Good", value: (row: StockItem) => row.good },
+          { header: "Rejected", value: (row: StockItem) => row.reject },
+          { header: "To pack", value: (row: StockItem) => row.toPack },
+          { header: "Packed", value: (row: StockItem) => row.packed },
+        ] : []),
+        { header: "Imported", value: (row) => row.imported },
         { header: "In", value: (row) => row.in },
         { header: "Out", value: (row) => row.out },
+        { header: "Dispatched", value: (row) => row.dispatched },
         { header: "In stock", value: (row) => row.balance },
+        ...(can(req, "costing.view")
+          ? [{ header: "Stock value (at cost)", value: (row: StockItem) => row.value ?? "" }]
+          : []),
         { header: "Last movement", value: (row) => day(row.lastMovementAt) },
       ],
       matching,
@@ -244,51 +293,6 @@ export function godownRoutes(): Router {
     );
   }) satisfies RequestHandler);
 
-  router.get("/finished-goods/items", view, (async (req, res) => {
-    const { matching, page, total } = await itemRows(req);
-    const sum = (key: "cut" | "good" | "reject" | "packed" | "dispatched" | "inStock") =>
-      matching.reduce((acc, row) => acc + row[key], 0);
-
-    res.json({
-      success: true,
-      data: {
-        items: page,
-        total,
-        totals: {
-          cut: sum("cut"),
-          good: sum("good"),
-          reject: sum("reject"),
-          packed: sum("packed"),
-          dispatched: sum("dispatched"),
-          inStock: sum("inStock"),
-        },
-      },
-    });
-  }) satisfies RequestHandler);
-
-  router.get("/finished-goods/items/export", view, (async (req, res) => {
-    const { matching } = await itemRows(req);
-
-    sendCsv(
-      req,
-      res,
-      "finished-items",
-      [
-        { header: "Item code", value: (row) => row.code },
-        { header: "Item / design", value: (row) => row.articleName },
-        { header: "Lots", value: (row) => row.lots },
-        { header: "Cut", value: (row) => row.cut },
-        { header: "Good", value: (row) => row.good },
-        { header: "Rejected", value: (row) => row.reject },
-        { header: "Packed", value: (row) => row.packed },
-        { header: "Dispatched", value: (row) => row.dispatched },
-        { header: "In godown", value: (row) => row.inStock },
-      ],
-      matching,
-      (row) => row.id,
-    );
-  }) satisfies RequestHandler);
-
   router.post("/dispatches", manage, (async (req, res) => {
     const dispatch = await godownService.dispatch(actorOf(req), dispatchSchema.parse(req.body), clientMeta(req));
 
@@ -297,13 +301,15 @@ export function godownRoutes(): Router {
 
   router.post("/dispatches/:id/reverse", manage, (async (req, res) => {
     const { reason } = reverseSchema.parse(req.body);
+
     const dispatch = await godownService.reverseDispatch(actorOf(req), idOf(req), reason, clientMeta(req));
 
     res.json({ success: true, data: { dispatch } });
   }) satisfies RequestHandler);
 
   router.post("/adjustments", manage, (async (req, res) => {
-    const adjustment = await godownService.adjust(actorOf(req), adjustSchema.parse(req.body), clientMeta(req));
+    const input = adjustSchema.parse(req.body);
+    const adjustment = await godownService.adjust(actorOf(req), input, clientMeta(req));
 
     res.status(201).json({ success: true, data: { adjustment } });
   }) satisfies RequestHandler);

@@ -2,7 +2,7 @@ import { prisma, transaction } from "../../db/prisma";
 import { AppError, ErrorCode, errors } from "../../lib/errors";
 import { recordAudit } from "../audit/audit.service";
 import { sessionService, type IssuedSession } from "../sessions/session.service";
-import type { AuthContext, ClientMeta, SessionSummary } from "../sessions/session.types";
+import type { AuthContext, Calendar, ClientMeta, SessionSummary } from "../sessions/session.types";
 import { toCurrentUserDto, type CurrentUserDto } from "../users/user.types";
 import { authRepository } from "./auth.repository";
 import {
@@ -157,19 +157,27 @@ export const authService = {
     return { user: await loadCurrentUser(session), session };
   },
 
-  async updateProfile(auth: AuthContext, input: { name: string }, meta: ClientMeta): Promise<CurrentUserDto> {
+  async updateProfile(
+    auth: AuthContext,
+    input: { name?: string | undefined; calendar?: Calendar | undefined },
+    meta: ClientMeta,
+  ): Promise<CurrentUserDto> {
     await transaction(async (tx) => {
-      await authRepository.updateName(tx, auth.user.id, input.name);
-      sessionService.forgetCached();
+      await authRepository.updateProfile(tx, auth.user.id, input);
       await recordAudit(tx, {
         type: "USER_UPDATED",
         actorUserId: auth.user.id,
         targetUserId: auth.user.id,
         meta,
-        metadata: { fields: ["name"] },
+        metadata: { fields: Object.keys(input).filter((key) => input[key as keyof typeof input] !== undefined) },
       });
     });
-    return toCurrentUserDto({ ...auth, user: { ...auth.user, name: input.name } });
+    // After commit: a request racing this one must not re-cache the old profile.
+    sessionService.forgetCached();
+    return toCurrentUserDto({
+      ...auth,
+      user: { ...auth.user, name: input.name ?? auth.user.name, calendar: input.calendar ?? auth.user.calendar },
+    });
   },
 
   listSessions(auth: AuthContext): Promise<(SessionSummary & { current: boolean })[]> {

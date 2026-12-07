@@ -1,0 +1,17 @@
+{
+	email {$ACME_EMAIL}
+}
+
+# No `encode` here: Next.js and the API already compress, and the API deliberately
+# leaves /api/v1/auth responses uncompressed (BREACH).
+
+{$LIVE_DOMAIN} {
+	header -Server
+	reverse_proxy md-live-web:3000
+}
+
+{$DEV_DOMAIN} {
+	header -Server
+	header X-Robots-Tag "noindex, nofollow"
+	reverse_proxy md-dev-web:3000
+}

@@ -25,7 +25,7 @@ export const FABRIC_COLUMNS: ColumnSpecs = {
 };
 
 export const INWARD_COLUMNS: ColumnSpecs = {
-  date: { type: "date", sql: "i.inward_date" },
+  date: { type: "date", sql: "i.inward_date", seasonSql: "i.season_id", carried: "i.bill_status = 'PENDING' AND i.reversed_at IS NULL" },
   number: { type: "number", sql: "i.number" },
   fabric: { type: "text", sql: "f.search_text", sortSql: "f.name" },
   quantity: { type: "number", sql: "i.quantity" },
@@ -46,7 +46,7 @@ export const INWARD_COLUMNS: ColumnSpecs = {
 };
 
 export const MOVEMENT_COLUMNS: ColumnSpecs = {
-  date: { type: "date", sql: "m.movement_date" },
+  date: { type: "date", sql: "m.movement_date", seasonSql: "m.season_id" },
   type: { type: "enum", sql: "m.type", values: MOVEMENT_TYPES },
   fabricName: { type: "text", sql: "f.search_text", sortSql: "f.name" },
   qtyIn: { type: "number", sql: "m.qty_in" },

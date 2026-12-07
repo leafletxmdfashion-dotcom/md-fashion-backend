@@ -1,8 +1,13 @@
+import { randomUUID } from "node:crypto";
+
 import { prisma, Prisma, transaction } from "../../db/prisma";
 import { factoryToday } from "../../lib/business-date";
+import type { Calendar } from "../../lib/calendar";
 import { AppError, ErrorCode, errors } from "../../lib/errors";
 import { articleService } from "../articles/article.service";
 import { recordAudit } from "../audit/audit.service";
+import { completionOf } from "../costing/costing";
+import { postSeasonLabour } from "../seasons/season-pay";
 import type { AuthContext, ClientMeta } from "../sessions/session.types";
 import {
   CALCULATION_VERSION,
@@ -22,6 +27,7 @@ import {
   type Totals,
 } from "./cutting.calc";
 import {
+  batchFabric,
   calcInputsOf,
   cutNumber,
   dec,
@@ -46,6 +52,8 @@ interface LockedLot {
   fabric_id: string;
   article_id: string;
   target_quantity: number | null;
+  /** CUTTING | WASTAGE */
+  source: string;
 }
 
 const kg = (micro: bigint) => toDecimal(micro, 6);
@@ -66,7 +74,7 @@ function validationError(issues: Issue[]): AppError {
 // Lock order everywhere: lot, then batch, then fabric. Writes to one lot are serialized.
 async function lockLot(tx: Tx, lotId: string): Promise<LockedLot> {
   const [lot] = await tx.$queryRaw<LockedLot[]>`
-    SELECT id, lot_number, status, fabric_id, article_id, target_quantity
+    SELECT id, lot_number, status, fabric_id, article_id, target_quantity, source
     FROM production_lots WHERE id = ${lotId}::uuid FOR UPDATE`;
 
   if (!lot) throw errors.notFound("Production lot");
@@ -81,10 +89,19 @@ function assertLotOpen(lot: LockedLot): void {
   if (lot.status === "CANCELLED") throw errors.conflict(`${lot.lot_number} is cancelled.`);
 }
 
+/** A lot made from wastage has no cutting of its own. */
+function assertCuttable(lot: Pick<LockedLot, "lot_number" | "source">, path?: string): void {
+  if (lot.source !== "WASTAGE") return;
+
+  const message = `${lot.lot_number} was made from wastage and cannot be cut. Use another lot number.`;
+
+  throw path ? fieldError(path, message) : errors.conflict(message);
+}
+
 /** Locks a batch and its lot in one statement, then loads the batch in one more. */
 async function lockBatch(tx: Tx, batchId: string): Promise<{ lot: LockedLot; batch: BatchRecord }> {
   const [lot] = await tx.$queryRaw<LockedLot[]>`
-    SELECT l.id, l.lot_number, l.status, l.fabric_id, l.article_id, l.target_quantity
+    SELECT l.id, l.lot_number, l.status, l.fabric_id, l.article_id, l.target_quantity, l.source
     FROM cutting_batches b JOIN production_lots l ON l.id = b.lot_id
     WHERE b.id = ${batchId}::uuid
     FOR UPDATE OF l, b`;
@@ -100,9 +117,13 @@ async function lockBatch(tx: Tx, batchId: string): Promise<{ lot: LockedLot; bat
  * latest balance instead of the one from before the other issue committed.
  */
 async function lockFabric(tx: Tx, fabricId: string) {
-  const [fabric] = await tx.$queryRaw<{ name: string; unit: string; balance: string; rate: string | null }[]>`
+  const [fabric] = await tx.$queryRaw<
+    { name: string; unit: string; balance: string; rate: string | null; pending_bills: number }[]
+  >`
     SELECT f.name, f.unit, s.balance::text AS balance,
-           round(s.purchased_amount / nullif(s.purchased_qty, 0), 4)::text AS rate
+           round(s.purchased_amount / nullif(s.purchased_qty, 0), 4)::text AS rate,
+           (SELECT count(*) FROM fabric_inwards i
+            WHERE i.fabric_id = f.id AND i.bill_status = 'PENDING' AND i.reversed_at IS NULL)::int AS pending_bills
     FROM fabrics f JOIN fabric_stock s ON s.fabric_id = f.id
     WHERE f.id = ${fabricId}::uuid FOR UPDATE OF f, s`;
 
@@ -169,12 +190,12 @@ async function issueRolls(
   actor: AuthContext,
   lot: LockedLot,
   batch: BatchRecord,
-): Promise<{ count: number; rate: string | null }> {
+): Promise<{ count: number; rate: string | null; provisional: boolean }> {
   const pending = batch.colours.flatMap((colour) =>
     colour.rolls.flatMap((roll) => (roll.status === "DRAFT" ? [{ roll, colour }] : [])),
   );
 
-  if (pending.length === 0) return { count: 0, rate: null };
+  if (pending.length === 0) return { count: 0, rate: null, provisional: false };
 
   const fabric = await lockFabric(tx, lot.fabric_id);
 
@@ -188,6 +209,7 @@ async function issueRolls(
   }
 
   const reference = `${cutNumber(batch.number)} · ${lot.lot_number}`;
+  const rateProvisional = fabric.rate === null || fabric.pending_bills > 0;
 
   // Bulk writes: three statements however many Thaan are issued.
   await tx.fabricMovement.createMany({
@@ -220,14 +242,15 @@ async function issueRolls(
   });
   await tx.cuttingRoll.updateMany({
     where: { id: { in: pending.map(({ roll }) => roll.id) } },
-    data: { status: "ISSUED", issuedAt: new Date(), fabricRate: fabric.rate },
+    // A purchase still waiting for its bill makes the average rate (billed purchases only) provisional.
+    data: { status: "ISSUED", issuedAt: new Date(), fabricRate: fabric.rate, rateProvisional },
   });
 
   await tx.cuttingBatch.update({ where: { id: batch.id }, data: { status: "ISSUED" } });
 
   if (lot.status === "DRAFT") await tx.productionLot.update({ where: { id: lot.id }, data: { status: "ACTIVE" } });
 
-  return { count: pending.length, rate: fabric.rate };
+  return { count: pending.length, rate: fabric.rate, provisional: rateProvisional };
 }
 
 function serializeTotals(totals: Totals) {
@@ -356,7 +379,15 @@ function toBatchDto(batch: BatchRecord, showCost: boolean) {
           finalizedBy: batch.finalizedBy?.name ?? null,
         }
       : null,
-    costs: posted && showCost ? { fabricCost: dec(batch.fabricCost), earningAmount: dec(batch.earningAmount) } : null,
+    costs:
+      posted && showCost
+        ? {
+            fabricCost: dec(batch.fabricCost),
+            earningAmount: dec(batch.earningAmount),
+            // A fabric bill was pending: re-costed when it is added.
+            provisional: batch.costProvisional,
+          }
+        : null,
     outputs: batch.outputs.map((output) => ({
       colourName: output.colourName,
       sizeLabel: output.sizeLabel,
@@ -474,13 +505,17 @@ async function lotDetail(id: string, showCost: boolean) {
     targetQuantity: lot.targetQuantity,
     notes: lot.notes,
     article: { id: lot.articleId, code: lot.articleCode, name: lot.articleName },
-    fabric: {
-      id: lot.fabric.id,
-      code: lot.fabric.code,
-      name: lot.fabric.name,
-      unit: lot.fabric.unit,
-      balanceKg: lot.fabric.stock?.balance.toFixed() ?? "0",
-    },
+    /** Null for a lot made from wastage. */
+    fabric: lot.fabric
+      ? {
+          id: lot.fabric.id,
+          code: lot.fabric.code,
+          name: lot.fabric.name,
+          unit: lot.fabric.unit,
+          balanceKg: lot.fabric.stock?.balance.toFixed() ?? "0",
+        }
+      : null,
+    source: lot.source,
     createdBy: lot.createdBy.name,
     createdAt: lot.createdAt,
     batches: batches.batches,
@@ -532,8 +567,8 @@ async function lotDetail(id: string, showCost: boolean) {
 export type LotDetailDto = Awaited<ReturnType<typeof lotDetail>>;
 
 export const lotService = {
-  async list(query: LotListQuery) {
-    const [page, summary] = await Promise.all([listLots(query), productionSummary()]);
+  async list(query: LotListQuery, calendar: Calendar) {
+    const [page, summary] = await Promise.all([listLots(query), productionSummary(calendar)]);
 
     return { ...page, summary };
   },
@@ -551,10 +586,12 @@ export const lotService = {
       await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext('production_lots.number'))`;
 
       const [existing] = await tx.$queryRaw<LockedLot[]>`
-        SELECT id, lot_number, status, fabric_id, article_id, target_quantity
+        SELECT id, lot_number, status, fabric_id, article_id, target_quantity, source
         FROM production_lots WHERE lot_key = lower(btrim(${input.lotNumber})) FOR UPDATE`;
 
       if (existing) {
+        assertCuttable(existing, "lotNumber");
+
         if (existing.status !== "DRAFT" && existing.status !== "ACTIVE") {
           throw fieldError(
             "lotNumber",
@@ -631,6 +668,11 @@ export const lotService = {
       const lot = await lockLot(tx, id);
       const batches = await tx.cuttingBatch.groupBy({ by: ["status"], where: { lotId: id }, _count: true });
 
+      // Its pieces, kilograms and cost belong to a wastage entry: undo that entry instead.
+      if (lot.source === "WASTAGE" && (input.status === "CANCELLED" || input.fabricId !== undefined)) {
+        throw errors.conflict(`${lot.lot_number} was made from wastage. Reverse its entry on the Wastage tab.`);
+      }
+
       const count = (...statuses: string[]) =>
         batches.filter((row) => statuses.includes(row.status)).reduce((sum, row) => sum + row._count, 0);
 
@@ -655,9 +697,10 @@ export const lotService = {
           });
         }
       } else if (input.status === "COMPLETED") {
-        if (lot.status !== "ACTIVE") throw errors.conflict("Only an active lot can be completed.");
+        // Same rules as the Costing page: nothing that can still add cost may be open.
+        const check = await completionOf(tx, id);
 
-        if (count("DRAFT", "ISSUED") > 0) throw errors.conflict("Finalize or delete the open cutting batches first.");
+        if (!check.canComplete) throw errors.conflict(check.blockers.join(" "));
       } else if (input.status === "ACTIVE") {
         if (lot.status !== "COMPLETED") throw errors.conflict("Only a completed lot can be reopened.");
       } else {
@@ -815,7 +858,7 @@ async function finalizeLocked(
         colour: colour.name,
         thaan: roll.thaan,
         movementDate: batch.cuttingDate,
-        unit: batch.lot.fabric.unit,
+        unit: batchFabric(batch).unit,
         createdById: actor.user.id,
       };
 
@@ -964,6 +1007,8 @@ async function finalizeLocked(
     where: { id },
     data: {
       status: "FINALIZED",
+      costProvisional:
+        issued.provisional || batch.colours.some((colour) => colour.rolls.some((roll) => roll.rateProvisional)),
       calculationVersion: CALCULATION_VERSION,
       calculatedPalaKg: result.marker.calculatedPalaKg === null ? null : kg(result.marker.calculatedPalaKg),
       activePalaKg: kg(result.marker.activePalaKg!),
@@ -976,12 +1021,16 @@ async function finalizeLocked(
       totalAcceptedPieces: result.totals.acceptedPieces,
       fabricCost: toDecimal(consumedCost + wastageCost, 2),
       earningAmount: earning ? toDecimal(earning.amount, 2) : null,
+      seasonPay: payMode === "SEASONAL",
       finalizedById: actor.user.id,
       finalizedAt: new Date(),
     },
   });
 
   if (lot.status === "DRAFT") await tx.productionLot.update({ where: { id: lot.id }, data: { status: "ACTIVE" } });
+
+  // Season pay: the lot's cutting labour is the season rate × pieces cut, once a rate is set.
+  if (payMode === "SEASONAL") await postSeasonLabour(tx, actor, [id]);
 
   await recordAudit(tx, {
     type: "CUTTING_FINALIZED",
@@ -1007,6 +1056,7 @@ export const cuttingService = {
       const lot = await lockLot(tx, lotId);
 
       assertLotOpen(lot);
+      assertCuttable(lot);
 
       return createBatch(tx, actor, lot, draft, meta);
     });
@@ -1172,7 +1222,7 @@ export const cuttingService = {
             fromState: "CUTTING",
             toState: "STORE",
             quantity: held,
-            unit: batch.lot.fabric.unit,
+            unit: batchFabric(batch).unit,
             reason,
             createdById: actor.user.id,
           })),
@@ -1195,7 +1245,8 @@ export const cuttingService = {
 
       await tx.cuttingRoll.updateMany({ where: { batchId: id }, data: { status: "REVERSED" } });
 
-      const costs = await tx.lotCost.findMany({ where: { batchId: id, reversalOfId: null } });
+      // Live costs only: a cost already re-priced (after a fabric bill) has its reversal and its replacement.
+      const costs = await tx.lotCost.findMany({ where: { batchId: id, reversalOfId: null, reversedBy: { is: null } } });
 
       await tx.lotCost.createMany({
         data: costs.map((cost) => ({
@@ -1249,3 +1300,97 @@ export const cuttingService = {
     return batchDto(id, showCost);
   },
 };
+
+/**
+ * Re-prices the fabric cost of cutting done while a purchase of this fabric was waiting for its
+ * bill, once no bill is pending any more: each such batch's fabric cost is reversed and posted
+ * again at the fabric's average rate over billed purchases. Lot costs stay append-only.
+ * Returns the batches re-costed. Called with the fabric locked (Add bill).
+ */
+export async function recostProvisionalCutting(tx: Tx, actor: AuthContext, fabricId: string): Promise<string[]> {
+  const [state] = await tx.$queryRaw<{ pending: number; rate: string | null }[]>`
+    SELECT (SELECT count(*) FROM fabric_inwards
+            WHERE fabric_id = ${fabricId}::uuid AND bill_status = 'PENDING' AND reversed_at IS NULL)::int AS pending,
+           round(s.purchased_amount / nullif(s.purchased_qty, 0), 4)::text AS rate
+    FROM fabric_stock s WHERE s.fabric_id = ${fabricId}::uuid`;
+
+  // Still a bill to come (or nothing billed at all): the cost stays provisional until then.
+  if (!state || state.pending > 0 || state.rate === null) return [];
+
+  const rate = state.rate;
+  const batches = await tx.$queryRaw<{ id: string; lot_id: string }[]>`
+    SELECT b.id, b.lot_id FROM cutting_batches b JOIN production_lots l ON l.id = b.lot_id
+    WHERE l.fabric_id = ${fabricId}::uuid AND b.cost_provisional AND b.status = 'FINALIZED'
+    ORDER BY b.number FOR UPDATE OF b`;
+  const date = today();
+
+  for (const batch of batches) {
+    const rolls = await tx.cuttingRoll.findMany({
+      where: { batchId: batch.id, status: "FINALIZED" },
+      select: { consumedKg: true, wastageKg: true },
+    });
+    const totals = rolls.reduce(
+      (sum, roll) => ({
+        consumed: sum.consumed + (parseScaled(roll.consumedKg?.toFixed() ?? "0", 6) ?? 0n),
+        wastage: sum.wastage + (parseScaled(roll.wastageKg?.toFixed() ?? "0", 6) ?? 0n),
+      }),
+      { consumed: 0n, wastage: 0n },
+    );
+    const { consumed, wastage } = fabricCosts([{ consumedKg: totals.consumed, wastageKg: totals.wastage, rate }]);
+    const live = await tx.lotCost.findMany({
+      where: {
+        batchId: batch.id,
+        kind: { in: ["FABRIC_CONSUMED", "FABRIC_WASTAGE"] },
+        reversalOfId: null,
+        reversedBy: { is: null },
+      },
+    });
+
+    if (live.length > 0) {
+      await tx.lotCost.createMany({
+        data: live.map((cost) => ({
+          lotId: cost.lotId,
+          batchId: batch.id,
+          sourceId: cost.sourceId,
+          kind: cost.kind,
+          entryDate: date,
+          quantity: cost.quantity.negated(),
+          rate: cost.rate,
+          amount: cost.amount.negated(),
+          reversalOfId: cost.id,
+          createdById: actor.user.id,
+        })),
+      });
+    }
+
+    // Fresh source ids: the (source, kind) of a live cost is unique, and the replaced rows keep theirs.
+    const priced = [
+      { kind: "FABRIC_CONSUMED", quantity: totals.consumed, paisa: consumed },
+      { kind: "FABRIC_WASTAGE", quantity: totals.wastage, paisa: wastage },
+    ].filter((cost) => cost.quantity > 0n);
+
+    await tx.lotCost.createMany({
+      data: priced.map((cost) => ({
+        lotId: batch.lot_id,
+        batchId: batch.id,
+        sourceId: randomUUID(),
+        kind: cost.kind,
+        entryDate: date,
+        quantity: kg(cost.quantity),
+        rate: ratePerKg(cost.paisa, cost.quantity),
+        amount: toDecimal(cost.paisa, 2),
+        createdById: actor.user.id,
+      })),
+    });
+    await tx.cuttingRoll.updateMany({
+      where: { batchId: batch.id },
+      data: { fabricRate: rate, rateProvisional: false },
+    });
+    await tx.cuttingBatch.update({
+      where: { id: batch.id },
+      data: { costProvisional: false, fabricCost: toDecimal(consumed + wastage, 2) },
+    });
+  }
+
+  return batches.map((batch) => batch.id);
+}

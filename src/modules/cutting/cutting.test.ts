@@ -176,7 +176,8 @@ describe("definition of done: one Thaan from new production to finalized cutting
 
     expect(posted.status).toBe("FINALIZED");
     expect(posted.posted).toMatchObject({ consumedKg: "29.82", wastageKg: "0.68", pala: 14, acceptedPieces: 56 });
-    expect(posted.costs).toEqual({ fabricCost: "15250", earningAmount: "140" });
+    // Cutting masters are paid by the season, not per cutting.
+    expect(posted.costs).toEqual({ fabricCost: "15250", earningAmount: null, provisional: false });
     expect(posted.outputs.map((o) => [o.sizeLabel, o.planned, o.available])).toEqual([
       ["S", 14, 14],
       ["M", 28, 28],
@@ -206,13 +207,13 @@ describe("definition of done: one Thaan from new production to finalized cutting
     expect(detail.costs.entries.map((c: { kind: string; amount: string }) => [c.kind, c.amount])).toEqual([
       ["FABRIC_CONSUMED", "14910.00"],
       ["FABRIC_WASTAGE", "340.00"],
-      ["CUTTING_LABOUR", "140.00"],
     ]);
     expect(detail.history).toHaveLength(3);
 
     const { rows } = await sql("SELECT amount::text AS amount, type FROM karigar_ledger");
 
-    expect(rows).toEqual([{ amount: "140.00", type: "EARNING" }]);
+    // Nothing is earned per cutting: the master is paid by the season.
+    expect(rows).toEqual([]);
   });
 
   it("10: finalizing twice posts exactly once", async () => {
@@ -226,8 +227,9 @@ describe("definition of done: one Thaan from new production to finalized cutting
 
     expect([first.status, second.status].sort()).toEqual([201, 409]);
     expect(await movements(batch.id)).toHaveLength(3);
-    expect((await sql("SELECT count(*)::int AS n FROM lot_costs")).rows[0].n).toBe(3);
-    expect((await sql("SELECT count(*)::int AS n FROM karigar_ledger")).rows[0].n).toBe(1);
+    // Fabric used + wastage; the master's labour waits for the season rate.
+    expect((await sql("SELECT count(*)::int AS n FROM lot_costs")).rows[0].n).toBe(2);
+    expect((await sql("SELECT count(*)::int AS n FROM karigar_ledger")).rows[0].n).toBe(0);
     expect(await balanceOf(owner, fabricId)).toBe(69.5);
   });
 });
@@ -264,7 +266,9 @@ describe("one request per action", () => {
       action: "issue",
     });
     expect(tooMuch.status).toBe(400);
-    expect((await sql("SELECT count(*)::int AS n FROM production_lots WHERE lot_number = 'L-TOO-MUCH'")).rows[0].n).toBe(0);
+    expect(
+      (await sql("SELECT count(*)::int AS n FROM production_lots WHERE lot_number = 'L-TOO-MUCH'")).rows[0].n,
+    ).toBe(0);
   });
 
   it("saves edits and issues or finalizes them in the same request", async () => {
@@ -281,7 +285,11 @@ describe("one request per action", () => {
     const colour = issued.body.data.batch.colours[0];
     const finalized = await owner.send("post", `/api/v1/cutting-batches/${batch.id}/finalize`, {
       cutting: draft(masterId, [
-        { id: colour.id, name: "Black", rolls: [{ id: colour.rolls[0].id, thaan: colour.rolls[0].thaan, issuedKg: "10", returnedKg: "1" }] },
+        {
+          id: colour.id,
+          name: "Black",
+          rolls: [{ id: colour.rolls[0].id, thaan: colour.rolls[0].thaan, issuedKg: "10", returnedKg: "1" }],
+        },
       ]),
     });
     expect(finalized.status).toBe(201);
@@ -550,7 +558,7 @@ describe("reversal", () => {
               (SELECT count(*)::int FROM cutting_movements) AS rows`,
     );
 
-    expect(sums.rows[0]).toEqual({ costs: "0.00", earned: "0.00", rows: 7 });
+    expect(sums.rows[0]).toEqual({ costs: "0.00", earned: null, rows: 7 });
     expect((await owner.get(`/api/v1/production-lots/${lot.id}`)).body.data.lot.inCuttingKg).toBe("0.000000");
     expect(
       (await owner.send("post", `/api/v1/cutting-batches/${batch.id}/reverse`, { reason: "Again please" })).status,
@@ -559,13 +567,26 @@ describe("reversal", () => {
 
   it("11: is blocked once cut pieces have gone downstream", async () => {
     const { owner, fabricId, masterId } = await setup();
-    const { batch } = await newProduction(owner, fabricId, draft(masterId, [black("30.500")]));
+    const { lot, batch } = await newProduction(owner, fabricId, draft(masterId, [black("30.500")]));
 
     await owner.send("post", `/api/v1/cutting-batches/${batch.id}/finalize`);
-    // Stitching is not built yet; simulate it drawing pieces down.
-    await sql(
-      "UPDATE cutting_outputs SET available_for_stitching = available_for_stitching - 2 WHERE size_label = 'M'",
-    );
+
+    // Two of its M pieces go to a karigar for stitching.
+    const tailor = await owner.send("post", "/api/v1/karigars", {
+      name: "Tara Tailor",
+      category: "KARIGAR",
+      payMode: "PER_PIECE",
+      payRate: 0,
+    });
+    const issued = await owner.send("post", "/api/v1/stitching/issues", {
+      lotId: lot.id,
+      operation: "Full stitching",
+      rate: 10,
+      issueDate: today,
+      teams: [{ karigarId: tailor.body.data.karigar.id, lines: [{ sizeLabel: "M", quantity: 2 }] }],
+    });
+
+    expect(issued.status, JSON.stringify(issued.body)).toBe(201);
 
     const res = await owner.send("post", `/api/v1/cutting-batches/${batch.id}/reverse`, { reason: "Wrong marker" });
 
@@ -578,6 +599,14 @@ describe("reversal", () => {
     const { batch } = await newProduction(owner, fabricId, draft(masterId, [black("30.500")]));
 
     await owner.send("post", `/api/v1/cutting-batches/${batch.id}/finalize`);
+    const advance = await owner.send("post", "/api/v1/payments/entries", {
+      karigarId: masterId,
+      type: "ADVANCE",
+      amount: 100,
+      entryDate: today,
+    });
+
+    expect(advance.status, JSON.stringify(advance.body)).toBe(201);
     await expect(sql("UPDATE cutting_movements SET quantity = 1")).rejects.toThrow(/append-only/);
     await expect(sql("DELETE FROM lot_costs")).rejects.toThrow(/append-only/);
     await expect(sql("DELETE FROM karigar_ledger")).rejects.toThrow(/append-only/);
@@ -650,13 +679,20 @@ describe("lots and articles", () => {
 
     expect(res.status, JSON.stringify(res.body)).toBe(201);
     expect(res.body.data.batch.lot.fabric.unit).toBe("METER");
-    expect(res.body.data.batch.posted).toMatchObject({ consumedKg: "28.8", wastageKg: "1.2", pala: 4, acceptedPieces: 16 });
+    expect(res.body.data.batch.posted).toMatchObject({
+      consumedKg: "28.8",
+      wastageKg: "1.2",
+      pala: 4,
+      acceptedPieces: 16,
+    });
     expect(await balanceOf(owner, metreId)).toBe(70);
     expect((await sql("SELECT DISTINCT unit FROM cutting_movements WHERE batch_id = $1", [batch.id])).rows).toEqual([
       { unit: "METER" },
     ]);
 
-    const reversed = await owner.send("post", `/api/v1/cutting-batches/${batch.id}/reverse`, { reason: "Wrong marker" });
+    const reversed = await owner.send("post", `/api/v1/cutting-batches/${batch.id}/reverse`, {
+      reason: "Wrong marker",
+    });
 
     expect(reversed.status).toBe(201);
     expect((await sql("SELECT DISTINCT unit FROM cutting_movements WHERE batch_id = $1", [batch.id])).rows).toEqual([
@@ -753,29 +789,61 @@ describe("permissions", () => {
     expect((await staff.get("/api/v1/karigars?earnedMin=1")).status).toBe(403);
   });
 
-  it("shows a karigar manager pay rates but not earnings, which need costing.view", async () => {
-    const { owner, fabricId, masterId } = await setup();
-    const { batch } = await newProduction(owner, fabricId, draft(masterId, [black("30.500")]));
-    await owner.send("post", `/api/v1/cutting-batches/${batch.id}/finalize`);
+  it("hides pay rates and earnings from a karigar manager without See prices & costs", async () => {
+    const { owner } = await setup();
+    const sita = await owner.send("post", "/api/v1/karigars", {
+      name: "Sita",
+      category: "KARIGAR",
+      payMode: "PER_PIECE",
+      payRate: 2.5,
+    });
+    const sitaId = sita.body.data.karigar.id as string;
     await createUser({ email: "supervisor@garment.test", role: "STITCHING_SUPERVISOR" });
     const supervisor = await loggedInClient("supervisor@garment.test");
 
-    expect((await owner.get(`/api/v1/karigars/${masterId}`)).body.data.karigar.earned).toBeGreaterThan(0);
-    const list = (await supervisor.get("/api/v1/karigars")).body.data.karigars;
-    expect(list[0]).toMatchObject({ name: "Ram Bahadur", payRate: 2.5, earned: null });
-    expect((await supervisor.get(`/api/v1/karigars/${masterId}`)).body.data.karigar).toMatchObject({
+    expect((await owner.get(`/api/v1/karigars/${sitaId}`)).body.data.karigar).toMatchObject({
       payRate: 2.5,
+      earned: 0,
+    });
+    const list = (await supervisor.get("/api/v1/karigars")).body.data.karigars;
+    expect(list.find((k: { name: string }) => k.name === "Sita")).toMatchObject({ payRate: null, earned: null });
+    expect((await supervisor.get(`/api/v1/karigars/${sitaId}`)).body.data.karigar).toMatchObject({
+      payRate: null,
       earned: null,
     });
     expect((await supervisor.get("/api/v1/karigars?earnedMin=1")).status).toBe(403);
-    expect((await supervisor.get("/api/v1/karigars?payRateMin=1")).status).toBe(200);
+    expect((await supervisor.get("/api/v1/karigars?payRateMin=1")).status).toBe(403);
 
-    const edited = await supervisor.send("put", `/api/v1/karigars/${masterId}`, {
-      name: "Ram Bahadur",
-      category: "CUTTING_MASTER",
+    const edited = await supervisor.send("put", `/api/v1/karigars/${sitaId}`, {
+      name: "Sita",
+      category: "KARIGAR",
       payMode: "PER_PIECE",
       payRate: 3,
     });
-    expect(edited.body.data.karigar).toMatchObject({ payRate: 3, earned: null });
+    // A rate from someone who may not see rates is ignored: the person keeps theirs.
+    expect(edited.status, JSON.stringify(edited.body)).toBe(200);
+    expect(edited.body.data.karigar).toMatchObject({ payRate: null, earned: null });
+    expect((await owner.get(`/api/v1/karigars/${sitaId}`)).body.data.karigar.payRate).toBe(2.5);
+  });
+
+  it("puts every cutting master on season pay, and nobody else", async () => {
+    const { owner, masterId } = await setup();
+
+    expect((await owner.get(`/api/v1/karigars/${masterId}`)).body.data.karigar).toMatchObject({
+      payMode: "SEASONAL",
+      payRate: 0,
+    });
+
+    const wrong = await owner.send("post", "/api/v1/karigars", {
+      name: "Hari",
+      category: "KARIGAR",
+      payMode: "SEASONAL",
+    });
+
+    expect(wrong.status).toBe(400);
+    expect(wrong.body.error.details.payMode).toEqual(["Season pay is only for cutting masters."]);
+    await expect(sql(`UPDATE karigars SET pay_mode = 'PER_PIECE' WHERE id = '${masterId}'`)).rejects.toThrow(
+      /karigars_season_pay/,
+    );
   });
 });

@@ -2,7 +2,10 @@ import { prisma, Prisma, transaction } from "../../db/prisma";
 import { factoryToday } from "../../lib/business-date";
 import { AppError, ErrorCode, errors } from "../../lib/errors";
 import { columnFilters, contains, orderBy, page, where } from "../../lib/list-query";
+import { activeAtSeason, rateAtSeason, throughSeason } from "../../lib/season-query";
 import { recordAudit } from "../audit/audit.service";
+import { assertLotOpenForWork } from "../costing/costing";
+import { postableDate } from "../seasons/seasons";
 import { packingBalance } from "../packing/packing.service";
 import type { AuthContext, ClientMeta } from "../sessions/session.types";
 import {
@@ -15,7 +18,9 @@ import {
   type RejectListQuery,
   type ReworkListQuery,
   type ReworkResolveInput,
+  type SetRateInput,
 } from "./stitching.schema";
+import { postRateDifference, rateHistory } from "./rate-change";
 import { paisaText, splitEarning, toPaisa, type SplitMember, type SplitMethod } from "./stitching.split";
 
 // Stitching: cut pieces issued to a Jogadi team (drawing down cutting output), then
@@ -33,6 +38,8 @@ export const receiptNumber = (number: number) => `SR-${String(number).padStart(4
 
 export const reworkNumber = (number: number) => `RW-${String(number).padStart(4, "0")}`;
 
+export const wastageNumber = (number: number) => `WU-${String(number).padStart(4, "0")}`;
+
 function fieldError(path: string, message: string): AppError {
   return new AppError(400, ErrorCode.VALIDATION_ERROR, message, { [path]: [message] });
 }
@@ -44,6 +51,12 @@ function audit(actor: AuthContext, meta: ClientMeta) {
 const today = () => new Date(factoryToday());
 
 const pcs = (count: number) => `${count.toLocaleString("en-IN")} piece${count === 1 ? "" : "s"}`;
+
+const receiptDescription = (number: number, lotNumber: string, good: number) =>
+  `Stitching ${receiptNumber(number)} · ${lotNumber} · ${pcs(good)} Good`;
+
+const reworkDescription = (number: number, lotNumber: string, recovered: number) =>
+  `Rework ${reworkNumber(number)} · ${lotNumber} · ${pcs(recovered)} recovered`;
 
 /** "M" for a bulk line (all colours of the size), "Black M" for an older colour line. */
 export const lineLabel = (colour: string, size: string) => (colour ? `${colour} ${size}` : size);
@@ -93,6 +106,8 @@ async function lockLot(tx: Tx, lotId: string, path = "lotId") {
 
   if (!lot) throw fieldError(path, "Choose a lot.");
 
+  assertLotOpenForWork(lot);
+
   return lot;
 }
 
@@ -102,7 +117,8 @@ interface LockedIssue {
   lot_id: string;
   lot_number: string;
   team_name: string;
-  rate: string;
+  /** Null = rate pending: nothing has been paid for this issue yet. */
+  rate: string | null;
   split_method: "EQUAL" | "PERCENT";
   status: string;
 }
@@ -291,6 +307,158 @@ function receiptSplit(
   return { method, amounts: result.amounts };
 }
 
+/**
+ * Checks the teams and karigars and posts one issue per team. With `draw`, the pieces come out of
+ * the lot's finalized cutting output (refused beyond what is waiting); a wastage lot's pieces are
+ * made and issued in one go, so nothing is drawn. Call inside a transaction with the lot locked.
+ */
+export async function createIssues(
+  tx: Tx,
+  actor: AuthContext,
+  meta: ClientMeta,
+  lot: { id: string; lot_number: string },
+  input: Omit<IssueInput, "lotId">,
+  draw: boolean,
+): Promise<string[]> {
+  const teamIds = input.teams.flatMap((entry) => (entry.teamId ? [entry.teamId] : []));
+  const karigarIds = input.teams.flatMap((entry) => (entry.karigarId ? [entry.karigarId] : []));
+  const teams = await tx.jogadiTeam.findMany({
+    where: { id: { in: teamIds }, kind: "JOGADI" },
+    select: {
+      id: true,
+      name: true,
+      active: true,
+      members: {
+        where: { leftAt: null },
+        orderBy: { joinedAt: "asc" },
+        select: { karigarId: true, karigar: { select: { name: true } } },
+      },
+    },
+  });
+  const karigars = await tx.karigar.findMany({
+    where: { id: { in: karigarIds } },
+    select: { id: true, name: true, active: true },
+  });
+  const teamById = new Map(teams.map((team) => [team.id, team]));
+  const karigarById = new Map(karigars.map((karigar) => [karigar.id, karigar]));
+  // A karigar on their own and as a member of a chosen team would be paid twice for one lot split.
+  const inTeams = new Map(
+    teams.flatMap((team) => team.members.map((member) => [member.karigarId, team.name] as const)),
+  );
+
+  input.teams.forEach((entry, index) => {
+    if (entry.karigarId) {
+      const karigar = karigarById.get(entry.karigarId);
+
+      if (!karigar?.active) throw fieldError(`teams.${index}.teamId`, "Choose an active karigar.");
+
+      const team = inTeams.get(karigar.id);
+
+      if (team) throw fieldError(`teams.${index}.teamId`, `${karigar.name} is already in ${team}, chosen above.`);
+
+      return;
+    }
+
+    const team = teamById.get(entry.teamId!);
+
+    if (!team?.active) throw fieldError(`teams.${index}.teamId`, "Choose an active Jogadi team.");
+
+    if (team.members.length === 0) {
+      throw fieldError(`teams.${index}.teamId`, `${team.name} has no members. Add them in Teams.`);
+    }
+  });
+
+  if (draw) {
+    const outputs = await lockOutputs(tx, lot.id);
+    const updates = new Map<string, number>();
+
+    input.teams.forEach((entry, teamIndex) => {
+      entry.lines.forEach((line, index) => {
+        const matching = outputs.filter((output) => feeds(output, line));
+        const available = matching.reduce((sum, output) => sum + (updates.get(output.id) ?? output.available), 0);
+        const label = lineLabel(line.colour, line.sizeLabel);
+
+        if (line.quantity > available) {
+          throw fieldError(
+            `teams.${teamIndex}.lines.${index}.quantity`,
+            available === 0
+              ? `No more ${label} pieces of ${lot.lot_number} are waiting for stitching.`
+              : `Only ${pcs(available)} of ${label} ${input.teams.length > 1 ? "are left for this team" : "are waiting for stitching"}.`,
+          );
+        }
+
+        let left = line.quantity;
+
+        for (const output of matching) {
+          const current = updates.get(output.id) ?? output.available;
+          const take = Math.min(current, left);
+
+          if (take > 0) updates.set(output.id, current - take);
+
+          left -= take;
+        }
+      });
+    });
+
+    await setAvailable(tx, updates);
+  }
+
+  const created: string[] = [];
+
+  for (const entry of input.teams) {
+    // SAFETY: validated above: a solo karigar or an active team with members.
+    const solo = entry.karigarId ? karigarById.get(entry.karigarId)! : null;
+    const team = entry.teamId ? teamById.get(entry.teamId)! : null;
+    const members = solo
+      ? [{ karigarId: solo.id, karigarName: solo.name }]
+      : team!.members.map((member) => ({ karigarId: member.karigarId, karigarName: member.karigar.name }));
+
+    const issue = await tx.stitchingIssue.create({
+      data: {
+        lotId: lot.id,
+        teamId: team?.id ?? null,
+        karigarId: solo?.id ?? null,
+        teamName: solo?.name ?? team!.name,
+        operation: input.operation,
+        rate: input.rate,
+        // Teams have no shares: earnings split equally (a receipt may still split by amount).
+        splitMethod: "EQUAL",
+        issueDate: new Date(input.issueDate),
+        notes: input.notes,
+        createdById: actor.user.id,
+        lines: {
+          createMany: {
+            data: entry.lines.map((line, position) => ({
+              colour: line.colour,
+              sizeLabel: line.sizeLabel,
+              position,
+              quantity: line.quantity,
+            })),
+          },
+        },
+        members: { createMany: { data: members } },
+      },
+      select: { id: true },
+    });
+
+    await recordAudit(tx, {
+      type: "STITCHING_ISSUED",
+      ...audit(actor, meta),
+      metadata: {
+        issueId: issue.id,
+        lotId: lot.id,
+        teamId: team?.id ?? null,
+        karigarId: solo?.id ?? null,
+        ratePending: input.rate === null,
+        pieces: entry.lines.reduce((sum, line) => sum + line.quantity, 0),
+      },
+    });
+    created.push(issue.id);
+  }
+
+  return created;
+}
+
 export const stitchingService = {
   /** Lots with cut pieces still waiting for stitching, for the issue form. */
   async availableLots(search: string | undefined) {
@@ -335,10 +503,9 @@ export const stitchingService = {
       }[]
     >`
       WITH cut AS (
-        SELECT o.size_label AS size, min(b.number) AS batch, min(o.position) AS position,
-               sum(o.accepted_quantity)::int AS cut, sum(o.available_for_stitching)::int AS unissued
-        FROM cutting_outputs o JOIN cutting_batches b ON b.id = o.batch_id AND b.status = 'FINALIZED'
-        WHERE o.lot_id = ${lotId}::uuid GROUP BY 1
+        SELECT size_label AS size, min(batch_number) AS batch, min(position) AS position,
+               sum(made)::int AS cut, sum(unissued)::int AS unissued
+        FROM lot_made_pieces WHERE lot_id = ${lotId}::uuid GROUP BY 1
       ), issued AS (
         SELECT l.size_label AS size, sum(l.quantity)::int AS issued, sum(l.received)::int AS received
         FROM stitching_issue_lines l JOIN stitching_issues i ON i.id = l.issue_id AND i.status = 'POSTED'
@@ -384,6 +551,7 @@ export const stitchingService = {
 
   async listIssues(query: IssueListQuery, showMoney: boolean) {
     const clauses = columnFilters(ISSUE_COLUMNS, query);
+    const seasonId = typeof query.seasonId === "string" ? query.seasonId : undefined;
 
     if (query.search) {
       const pattern = contains(query.search);
@@ -396,16 +564,27 @@ export const stitchingService = {
 
     if (query.teamId) clauses.push(Prisma.sql`i.team_id = ${query.teamId}::uuid`);
 
+    if (query.karigarId) clauses.push(Prisma.sql`i.karigar_id = ${query.karigarId}::uuid`);
+
+    if (query.ratePending) clauses.push(Prisma.sql`i.period_rate IS NULL AND i.period_status = 'POSTED'`);
+
     const filter = where(clauses);
     const order = orderBy(ISSUE_COLUMNS, query, "i.issue_date DESC", "i.number DESC");
 
     const from = Prisma.sql`
-      FROM stitching_issues i
+      FROM (SELECT source.*, CASE WHEN ${activeAtSeason("source.reversed_at", seasonId)} THEN 'POSTED' ELSE 'REVERSED' END AS period_status,
+                   ${rateAtSeason("source", "STITCHING_ISSUE", seasonId)} AS period_rate
+            FROM stitching_issues source) i
       JOIN production_lots lp ON lp.id = i.lot_id
-      JOIN LATERAL (SELECT sum(quantity)::int AS issued, sum(received)::int AS received
-                    FROM stitching_issue_lines WHERE issue_id = i.id) t ON true`;
+      JOIN LATERAL (SELECT sum(quantity)::int AS issued,
+        ${seasonId ? Prisma.sql`(SELECT COALESCE(sum(rl.received), 0)::int FROM stitching_receipt_lines rl
+          JOIN stitching_receipts r ON r.id = rl.receipt_id WHERE r.issue_id = i.id
+            AND ${activeAtSeason("r.reversed_at", seasonId)} AND ${throughSeason("r.season_id", seasonId)}
+            AND r.receipt_date <= COALESCE((SELECT end_date FROM seasons WHERE id = ${seasonId}::uuid), 'infinity'::date))`
+          : Prisma.sql`sum(received)::int`} AS received
+        FROM stitching_issue_lines WHERE issue_id = i.id) t ON true`;
 
-    const [rows, [summary]] = await Promise.all([
+    const [rows, [summary], [pending]] = await Promise.all([
       prisma.$queryRaw<
         {
           id: string;
@@ -413,8 +592,9 @@ export const stitchingService = {
           issue_date: string;
           status: string;
           operation: string;
-          rate: string;
-          team_id: string;
+          rate: string | null;
+          team_id: string | null;
+          karigar_id: string | null;
           team_name: string;
           lot_id: string;
           lot_number: string;
@@ -423,14 +603,17 @@ export const stitchingService = {
           received: number;
         }[]
       >`
-        SELECT i.id, i.number, i.issue_date::text AS issue_date, i.status, i.operation, i.rate::text AS rate,
-               i.team_id, i.team_name, lp.id AS lot_id, lp.lot_number, lp.article_name, t.issued, t.received
+        SELECT i.id, i.number, i.issue_date::text AS issue_date, i.period_status AS status, i.operation, i.period_rate::text AS rate,
+               i.team_id, i.karigar_id, i.team_name, lp.id AS lot_id, lp.lot_number, lp.article_name, t.issued, t.received
         ${from} ${filter} ${order} ${page(query)}`,
       prisma.$queryRaw<{ total: number; wip: number; open: number }[]>`
         SELECT count(*)::int AS total,
-               COALESCE(sum(t.issued - t.received) FILTER (WHERE i.status = 'POSTED'), 0)::int AS wip,
-               count(*) FILTER (WHERE i.status = 'POSTED' AND t.issued > t.received)::int AS open
+               COALESCE(sum(t.issued - t.received) FILTER (WHERE i.period_status = 'POSTED'), 0)::int AS wip,
+               count(*) FILTER (WHERE i.period_status = 'POSTED' AND t.issued > t.received)::int AS open
         ${from} ${filter}`,
+      // Whatever the filters: posted issues whose rate is still to be set.
+      prisma.$queryRaw<{ count: number }[]>`
+        SELECT count(*)::int AS count FROM stitching_issues WHERE rate IS NULL AND status = 'POSTED'`,
     ]);
 
     return {
@@ -441,18 +624,21 @@ export const stitchingService = {
         status: row.status,
         operation: row.operation,
         rate: showMoney ? row.rate : null,
+        ratePending: row.rate === null,
+        /** Team id, or null when the work went to one karigar (karigarId); name is either's. */
         team: { id: row.team_id, name: row.team_name },
+        karigarId: row.karigar_id,
         lot: { id: row.lot_id, lotNumber: row.lot_number, articleName: row.article_name },
         issued: row.issued,
         received: row.received,
         wip: row.status === "POSTED" ? row.issued - row.received : 0,
       })),
       total: summary!.total,
-      summary: { wip: summary!.wip, open: summary!.open },
+      summary: { wip: summary!.wip, open: summary!.open, ratePending: pending!.count },
     };
   },
 
-  async getIssue(id: string, showMoney: boolean) {
+  async getIssue(id: string, showMoney: boolean, seasonId?: string) {
     const issue = await prisma.stitchingIssue.findUnique({
       where: { id },
       include: {
@@ -475,30 +661,58 @@ export const stitchingService = {
 
     if (!issue) throw errors.notFound("Stitching issue");
 
+    const [historical] = seasonId ? await prisma.$queryRaw<{ active: boolean; rate: string | null }[]>`
+      SELECT ${activeAtSeason("i.reversed_at", seasonId)} AS active,
+             (${rateAtSeason("i", "STITCHING_ISSUE", seasonId)})::text AS rate
+      FROM stitching_issues i WHERE i.id = ${id}::uuid` : [];
+    const receiptStates = seasonId ? await prisma.$queryRaw<{ id: string; active: boolean }[]>`
+      SELECT r.id, ${activeAtSeason("r.reversed_at", seasonId)} AS active FROM stitching_receipts r
+      WHERE r.issue_id = ${id}::uuid AND ${throughSeason("r.season_id", seasonId)}
+        AND r.receipt_date <= COALESCE((SELECT end_date FROM seasons WHERE id = ${seasonId}::uuid), 'infinity'::date)` : null;
+    const states = receiptStates ? new Map(receiptStates.map((row) => [row.id, row.active])) : null;
+    const receipts = states ? issue.receipts.filter((receipt) => states.has(receipt.id)) : issue.receipts;
+    const effectiveRate = historical ? historical.rate : issue.rate?.toFixed(2) ?? null;
+    const issueActive = historical ? historical.active : issue.status === "POSTED";
+
+    const visibleEarnings = seasonId && showMoney ? await prisma.$queryRaw<{ id: string }[]>`
+      SELECT l.id FROM karigar_ledger l WHERE l.source_type = 'STITCHING' AND l.type = 'EARNING'
+        AND l.source_id IN (SELECT id FROM stitching_receipts WHERE issue_id = ${id}::uuid)
+        AND ${throughSeason("l.season_id", seasonId)}
+        AND l.entry_date <= COALESCE((SELECT end_date FROM seasons WHERE id = ${seasonId}::uuid), 'infinity'::date)` : null;
+
     const earnings = showMoney
       ? await prisma.karigarLedgerEntry.findMany({
           where: {
             sourceType: "STITCHING",
-            sourceId: { in: issue.receipts.map((receipt) => receipt.id) },
+            sourceId: { in: receipts.map((receipt) => receipt.id) },
             type: "EARNING",
+            ...(visibleEarnings ? { id: { in: visibleEarnings.map((row) => row.id) } } : {}),
           },
           select: { sourceId: true, karigarId: true, amount: true },
         })
       : [];
 
+    const rateChanges = showMoney ? await rateHistory("STITCHING_ISSUE", issue.id, seasonId) : [];
     const linesById = new Map(issue.lines.map((line) => [line.id, line]));
+    const receivedAtClose = new Map<string, number>();
+    if (states) for (const receipt of receipts) if (states.get(receipt.id)) for (const line of receipt.lines) {
+      receivedAtClose.set(line.issueLineId, (receivedAtClose.get(line.issueLineId) ?? 0) + line.received);
+    }
 
     return {
       id: issue.id,
       number: issue.number,
-      status: issue.status,
+      status: historical ? (issueActive ? "POSTED" : "REVERSED") : issue.status,
       date: issue.issueDate.toISOString().slice(0, 10),
       operation: issue.operation,
-      rate: showMoney ? issue.rate.toFixed(2) : null,
+      rate: showMoney && effectiveRate !== null ? new Prisma.Decimal(effectiveRate).toFixed(2) : null,
+      ratePending: effectiveRate === null,
+      rateChanges: showMoney ? rateChanges : null,
       splitMethod: issue.splitMethod,
       notes: issue.notes,
       lot: issue.lot,
       team: { id: issue.teamId, name: issue.teamName },
+      karigarId: issue.karigarId,
       members: issue.members.map((member) => ({
         karigarId: member.karigarId,
         name: member.karigarName,
@@ -509,17 +723,17 @@ export const stitchingService = {
         colour: line.colour,
         sizeLabel: line.sizeLabel,
         quantity: line.quantity,
-        received: line.received,
-        outstanding: issue.status === "POSTED" ? line.quantity - line.received : 0,
+        received: states ? (receivedAtClose.get(line.id) ?? 0) : line.received,
+        outstanding: issueActive ? line.quantity - (states ? (receivedAtClose.get(line.id) ?? 0) : line.received) : 0,
       })),
-      receipts: issue.receipts.map((receipt) => ({
+      receipts: receipts.map((receipt) => ({
         id: receipt.id,
         number: receipt.number,
-        status: receipt.status,
+        status: states ? (states.get(receipt.id) ? "POSTED" : "REVERSED") : receipt.status,
         date: receipt.receiptDate.toISOString().slice(0, 10),
         splitMethod: receipt.splitMethod,
         good: receipt.good,
-        earning: showMoney ? receipt.earning.toFixed(2) : null,
+        earning: showMoney ? (historical ? new Prisma.Decimal(effectiveRate ?? 0).times(receipt.good).toFixed(2) : receipt.earning.toFixed(2)) : null,
         notes: receipt.notes,
         lines: receipt.lines
           .map((line) => ({
@@ -540,13 +754,13 @@ export const stitchingService = {
           : null,
         createdBy: receipt.createdBy.name,
         createdAt: receipt.createdAt,
-        reversal: receipt.reversedAt
+        reversal: receipt.reversedAt && !(states?.get(receipt.id))
           ? { at: receipt.reversedAt, by: receipt.reversedBy?.name ?? null, reason: receipt.reversalReason }
           : null,
       })),
       createdBy: issue.createdBy.name,
       createdAt: issue.createdAt,
-      reversal: issue.reversedAt
+      reversal: issue.reversedAt && !historical?.active
         ? { at: issue.reversedAt, by: issue.reversedBy?.name ?? null, reason: issue.reversalReason }
         : null,
     };
@@ -563,118 +777,14 @@ export const stitchingService = {
 
       if (lot.status === "CANCELLED") throw fieldError("lotId", `${lot.lot_number} is cancelled.`);
 
-      const teams = await tx.jogadiTeam.findMany({
-        where: { id: { in: input.teams.map((team) => team.teamId) } },
-        select: {
-          id: true,
-          name: true,
-          active: true,
-          members: {
-            where: { leftAt: null },
-            orderBy: { joinedAt: "asc" },
-            select: { karigarId: true, sharePercent: true, karigar: { select: { name: true } } },
-          },
-        },
-      });
-      const teamById = new Map(teams.map((team) => [team.id, team]));
+      const [source] = await tx.$queryRaw<{ source: string }[]>`
+        SELECT source FROM production_lots WHERE id = ${lot.id}::uuid`;
 
-      input.teams.forEach((entry, index) => {
-        const team = teamById.get(entry.teamId);
-
-        if (!team?.active) throw fieldError(`teams.${index}.teamId`, "Choose an active Jogadi team.");
-
-        if (team.members.length === 0) {
-          throw fieldError(`teams.${index}.teamId`, `${team.name} has no members. Add them in Jogadi Teams.`);
-        }
-      });
-
-      const outputs = await lockOutputs(tx, lot.id);
-      const updates = new Map<string, number>();
-
-      input.teams.forEach((entry, teamIndex) => {
-        entry.lines.forEach((line, index) => {
-          const matching = outputs.filter((output) => feeds(output, line));
-          const available = matching.reduce((sum, output) => sum + (updates.get(output.id) ?? output.available), 0);
-          const label = lineLabel(line.colour, line.sizeLabel);
-
-          if (line.quantity > available) {
-            throw fieldError(
-              `teams.${teamIndex}.lines.${index}.quantity`,
-              available === 0
-                ? `No more ${label} pieces of ${lot.lot_number} are waiting for stitching.`
-                : `Only ${pcs(available)} of ${label} ${input.teams.length > 1 ? "are left for this team" : "are waiting for stitching"}.`,
-            );
-          }
-
-          let left = line.quantity;
-
-          for (const output of matching) {
-            const current = updates.get(output.id) ?? output.available;
-            const take = Math.min(current, left);
-
-            if (take > 0) updates.set(output.id, current - take);
-
-            left -= take;
-          }
-        });
-      });
-
-      await setAvailable(tx, updates);
-
-      const created: string[] = [];
-
-      for (const entry of input.teams) {
-        const team = teamById.get(entry.teamId)!;
-        const shared = team.members.every((member) => member.sharePercent !== null);
-
-        const issue = await tx.stitchingIssue.create({
-          data: {
-            lotId: lot.id,
-            teamId: team.id,
-            teamName: team.name,
-            operation: input.operation,
-            rate: input.rate,
-            splitMethod: shared ? "PERCENT" : "EQUAL",
-            issueDate: new Date(input.issueDate),
-            notes: input.notes,
-            createdById: actor.user.id,
-            lines: {
-              createMany: {
-                data: entry.lines.map((line, position) => ({
-                  colour: line.colour,
-                  sizeLabel: line.sizeLabel,
-                  position,
-                  quantity: line.quantity,
-                })),
-              },
-            },
-            members: {
-              createMany: {
-                data: team.members.map((member) => ({
-                  karigarId: member.karigarId,
-                  karigarName: member.karigar.name,
-                  sharePercent: shared ? member.sharePercent : null,
-                })),
-              },
-            },
-          },
-          select: { id: true },
-        });
-
-        await recordAudit(tx, {
-          type: "STITCHING_ISSUED",
-          ...audit(actor, meta),
-          metadata: {
-            issueId: issue.id,
-            lotId: lot.id,
-            teamId: team.id,
-            pieces: entry.lines.reduce((sum, line) => sum + line.quantity, 0),
-          },
-        });
-        created.push(issue.id);
+      if (source?.source === "WASTAGE") {
+        throw fieldError("lotId", `${lot.lot_number} was made from wastage; its pieces were issued when it was made.`);
       }
 
-      return created;
+      return createIssues(tx, actor, meta, lot, input, true);
     });
 
     const showMoney = actor.user.permissions.has("costing.view");
@@ -688,6 +798,14 @@ export const stitchingService = {
       const issue = await lockIssue(tx, id);
 
       if (issue.status === "REVERSED") throw errors.conflict(`${issueNumber(issue.number)} has already been reversed.`);
+
+      const wastage = await tx.wastageEntry.findUnique({ where: { lotId: issue.lot_id }, select: { number: true } });
+
+      if (wastage) {
+        throw errors.conflict(
+          `${issue.lot_number} was made from wastage. Reverse ${wastageNumber(wastage.number)} on the Wastage tab instead.`,
+        );
+      }
 
       const lines = await tx.stitchingIssueLine.findMany({ where: { issueId: id } });
 
@@ -739,6 +857,106 @@ export const stitchingService = {
   },
 
   /**
+   * Sets a pending rate, paying everything received so far as if it had been known all along,
+   * or changes a rate: pieces already paid get the difference posted on top (rate_changes).
+   * The issue's own split decides who gets what.
+   */
+  async setRate(actor: AuthContext, issueId: string, input: SetRateInput, meta: ClientMeta) {
+    await transaction(async (tx) => {
+      const issue = await lockIssue(tx, issueId);
+
+      if (issue.status === "REVERSED") throw errors.conflict(`${issueNumber(issue.number)} has been reversed.`);
+
+      const rate = input.rate.toFixed(2);
+
+      if (issue.rate === rate) throw fieldError("rate", `The rate is already Rs ${rate}.`);
+
+      const [receipts, resolutions, members] = await Promise.all([
+        tx.stitchingReceipt.findMany({
+          where: { issueId, status: "POSTED", good: { gt: 0 } },
+          select: { id: true, number: true, good: true, receiptDate: true },
+          orderBy: { number: "asc" },
+        }),
+        tx.reworkResolution.findMany({
+          where: { rework: { issueId }, recovered: { gt: 0 } },
+          select: { id: true, recovered: true, resolvedOn: true, rework: { select: { number: true } } },
+        }),
+        snapshotMembers(tx, issueId),
+      ]);
+      const paidPieces =
+        receipts.reduce((sum, receipt) => sum + receipt.good, 0) +
+        resolutions.reduce((sum, resolution) => sum + resolution.recovered, 0);
+
+      if (issue.rate === null) {
+        // Nothing was paid while the rate was blank: pay each receipt and recovered rework now.
+        const pay = async (
+          source: { type: "STITCHING" | "REWORK"; id: string; date: Date; pieces: number },
+          description: string,
+        ) => {
+          const split = splitEarning(BigInt(source.pieces) * toPaisa(rate), issue.split_method, members);
+
+          // SAFETY: the issue's own split over its own members; it succeeded when the issue was made.
+          if (!split.ok) throw errors.conflict(split.message);
+
+          await postEarning(tx, actor, {
+            sourceType: source.type,
+            sourceId: source.id,
+            lotId: issue.lot_id,
+            // On the work's date, or today when that date is in a closed season.
+            date: await postableDate(tx, source.date),
+            pieces: source.pieces,
+            rate,
+            amounts: split.amounts,
+            description,
+          });
+        };
+
+        for (const receipt of receipts) {
+          await pay(
+            { type: "STITCHING", id: receipt.id, date: receipt.receiptDate, pieces: receipt.good },
+            receiptDescription(receipt.number, issue.lot_number, receipt.good),
+          );
+        }
+
+        for (const resolution of resolutions) {
+          await pay(
+            { type: "REWORK", id: resolution.id, date: resolution.resolvedOn, pieces: resolution.recovered },
+            reworkDescription(resolution.rework.number, issue.lot_number, resolution.recovered),
+          );
+        }
+      } else if (paidPieces > 0 && !input.reason) {
+        throw fieldError("reason", `Say why: pay already posted for ${pcs(paidPieces)} is adjusted.`);
+      }
+
+      await postRateDifference(tx, actor, {
+        sourceType: "STITCHING_ISSUE",
+        sourceId: issueId,
+        lotId: issue.lot_id,
+        oldRate: issue.rate,
+        newRate: rate,
+        pieces: paidPieces,
+        members,
+        method: issue.split_method,
+        costKind: "STITCHING_LABOUR",
+        label: `${issueNumber(issue.number)} · ${issue.lot_number}`,
+        reason: input.reason,
+      });
+      await tx.stitchingIssue.update({ where: { id: issueId }, data: { rate } });
+      // Receipts show what their pieces earn now.
+      await tx.$executeRaw`
+        UPDATE stitching_receipts SET earning = round(good * ${rate}::numeric, 2)
+        WHERE issue_id = ${issueId}::uuid AND status = 'POSTED'`;
+      await recordAudit(tx, {
+        type: "STITCHING_RATE_SET",
+        ...audit(actor, meta),
+        metadata: { issueId, oldRate: issue.rate, newRate: rate, paidPieces, reason: input.reason },
+      });
+    });
+
+    return this.getIssue(issueId, true);
+  },
+
+  /**
    * Receives stitched pieces back: Good + Rework + Reject per line, never more than
    * the team still holds. Good pieces are paid now; rework goes to the rework list.
    */
@@ -774,9 +992,14 @@ export const stitchingService = {
         }
       });
 
+      // Rate pending: pieces come back as usual; pay is posted when the rate is set, the issue's way.
+      if (issue.rate === null && input.split) {
+        throw fieldError("split", "Set the rate first to split the pay differently.");
+      }
+
       const members = await snapshotMembers(tx, issueId);
       const good = input.lines.reduce((sum, line) => sum + line.good, 0);
-      const total = BigInt(good) * toPaisa(issue.rate);
+      const total = issue.rate === null ? 0n : BigInt(good) * toPaisa(issue.rate);
       const split = receiptSplit(input.split, issue, members, total);
       const date = new Date(input.receiptDate);
 
@@ -835,16 +1058,18 @@ export const stitchingService = {
         });
       }
 
-      await postEarning(tx, actor, {
-        sourceType: "STITCHING",
-        sourceId: receipt.id,
-        lotId: issue.lot_id,
-        date,
-        pieces: good,
-        rate: issue.rate,
-        amounts: split.amounts,
-        description: `Stitching ${receiptNumber(receipt.number)} · ${issue.lot_number} · ${pcs(good)} Good`,
-      });
+      if (issue.rate !== null) {
+        await postEarning(tx, actor, {
+          sourceType: "STITCHING",
+          sourceId: receipt.id,
+          lotId: issue.lot_id,
+          date,
+          pieces: good,
+          rate: issue.rate,
+          amounts: split.amounts,
+          description: receiptDescription(receipt.number, issue.lot_number, good),
+        });
+      }
 
       await recordAudit(tx, {
         type: "STITCHING_RECEIVED",
@@ -871,8 +1096,8 @@ export const stitchingService = {
     await transaction(async (tx) => {
       const issue = await lockIssue(tx, found.issueId);
 
-      const [receipt] = await tx.$queryRaw<{ number: number; status: string }[]>`
-        SELECT number, status FROM stitching_receipts WHERE id = ${receiptId}::uuid FOR UPDATE`;
+      const [receipt] = await tx.$queryRaw<{ number: number; status: string; good: number }[]>`
+        SELECT number, status, good FROM stitching_receipts WHERE id = ${receiptId}::uuid FOR UPDATE`;
 
       if (receipt!.status === "REVERSED")
         throw errors.conflict(`${receiptNumber(receipt!.number)} has already been reversed.`);
@@ -908,6 +1133,34 @@ export const stitchingService = {
         UPDATE stitching_issue_lines l SET received = l.received - v.received
         FROM (VALUES ${Prisma.join(values)}) AS v (id, received) WHERE l.id = v.id`;
       await tx.reworkItem.updateMany({ where: { receiptId }, data: { status: "CANCELLED" } });
+
+      // If the rate changed after this receipt was paid, its pieces carry the later difference too:
+      // take that back as well, so the pieces end at zero pay.
+      const paidAt = await tx.lotCost.findFirst({
+        where: { sourceId: receiptId, kind: "STITCHING_LABOUR", reversalOfId: null },
+        select: { rate: true },
+      });
+
+      if (issue.rate !== null && receipt!.good > 0) {
+        const paidRate = paidAt ? paidAt.rate.toFixed(2) : "0.00";
+
+        if (paidRate !== issue.rate) {
+          await postRateDifference(tx, actor, {
+            sourceType: "STITCHING_ISSUE",
+            sourceId: issue.id,
+            lotId: issue.lot_id,
+            oldRate: issue.rate,
+            newRate: paidRate,
+            pieces: receipt!.good,
+            members: await snapshotMembers(tx, issue.id),
+            method: issue.split_method,
+            costKind: "STITCHING_LABOUR",
+            label: `${issueNumber(issue.number)} · ${issue.lot_number}`,
+            reason: `${receiptNumber(receipt!.number)} reversed: ${reason}`.slice(0, 300),
+          });
+        }
+      }
+
       await reverseEarning(tx, actor, "STITCHING", receiptId, reason);
       await tx.stitchingReceipt.update({
         where: { id: receiptId },
@@ -1067,7 +1320,8 @@ export const stitchingService = {
 
       const date = new Date(input.resolvedOn);
       const members = await snapshotMembers(tx, found.issueId);
-      const total = BigInt(input.recovered) * toPaisa(issue.rate);
+      // Rate pending: paid when the rate is set.
+      const total = issue.rate === null ? 0n : BigInt(input.recovered) * toPaisa(issue.rate);
       const split = splitEarning(total, issue.split_method, members);
 
       if (!split.ok) throw fieldError("recovered", split.message);
@@ -1094,7 +1348,7 @@ export const stitchingService = {
         data: { recovered, failed, status: done ? (recovered > 0 ? "COMPLETED" : "FAILED") : "IN_PROGRESS" },
       });
 
-      if (input.recovered > 0) {
+      if (input.recovered > 0 && issue.rate !== null) {
         await postEarning(tx, actor, {
           sourceType: "REWORK",
           sourceId: resolution.id,
@@ -1103,7 +1357,7 @@ export const stitchingService = {
           pieces: input.recovered,
           rate: issue.rate,
           amounts: split.amounts,
-          description: `Rework ${reworkNumber(item!.number)} · ${issue.lot_number} · ${pcs(input.recovered)} recovered`,
+          description: reworkDescription(item!.number, issue.lot_number, input.recovered),
         });
       }
 
@@ -1132,7 +1386,7 @@ export const stitchingService = {
     const filter = where(clauses);
 
     const source = Prisma.sql`
-      (SELECT rl.id, r.receipt_date AS date, 'RECEIPT' AS source, r.number, r.lot_id, lp.lot_number, lp.article_name,
+      (SELECT rl.id, r.receipt_date AS date, r.season_id, 'RECEIPT' AS source, r.number, r.lot_id, lp.lot_number, lp.article_name,
               i.team_name, rl.colour, rl.size_label, rl.reject AS quantity, rl.reject_reason AS reason
        FROM stitching_receipt_lines rl
        JOIN stitching_receipts r ON r.id = rl.receipt_id AND r.status = 'POSTED'
@@ -1140,7 +1394,7 @@ export const stitchingService = {
        JOIN production_lots lp ON lp.id = r.lot_id
        WHERE rl.reject > 0
        UNION ALL
-       SELECT rr.id, rr.resolved_on, 'REWORK', w.number, w.lot_id, lp.lot_number, lp.article_name,
+       SELECT rr.id, rr.resolved_on, rr.season_id, 'REWORK', w.number, w.lot_id, lp.lot_number, lp.article_name,
               i.team_name, w.colour, w.size_label, rr.failed, rr.failed_reason
        FROM rework_resolutions rr
        JOIN rework_items w ON w.id = rr.rework_id

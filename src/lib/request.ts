@@ -2,7 +2,7 @@ import type { Request } from "express";
 
 import { hasPermission } from "../modules/permissions/permission.service";
 import type { Permission } from "../modules/permissions/permission.types";
-import type { AuthContext, ClientMeta } from "../modules/sessions/session.types";
+import type { AuthContext, Calendar, ClientMeta } from "../modules/sessions/session.types";
 import { errors } from "./errors";
 
 // IP and user agent are audit/risk signals only, never authentication factors.
@@ -11,6 +11,8 @@ export function clientMeta(req: Request): ClientMeta {
   return {
     ip: req.ip ?? null,
     userAgent: req.get("user-agent")?.slice(0, 512) ?? null,
+    // Set by pino-http (app.ts) from a valid incoming X-Request-Id or a new UUID.
+    requestId: typeof req.id === "string" ? req.id.slice(0, 100) : null,
   };
 }
 
@@ -41,4 +43,9 @@ export function normalizePhone(phone: string): string {
 /** A login id is an email when it has an @, otherwise a phone number. */
 export function loginLookup(id: string): { email: string } | { phone: string } {
   return id.includes("@") ? { email: normalizeEmail(id) } : { phone: normalizePhone(id) };
+}
+
+/** The calendar the signed-in user sees dates in (month totals, exports); AD when unknown. */
+export function calendarOf(req: Request): Calendar {
+  return req.auth?.user.calendar ?? "AD";
 }

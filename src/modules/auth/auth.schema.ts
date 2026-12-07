@@ -66,7 +66,13 @@ export const forgotPasswordSchema = z.strictObject({ email: emailSchema });
 
 export const resetPasswordSchema = z.strictObject({ token: tokenSchema, newPassword: newPasswordSchema });
 
-export const updateProfileSchema = z.strictObject({ name: nameSchema });
+export const updateProfileSchema = z
+  .strictObject({
+    name: nameSchema.optional(),
+    /** The calendar dates are shown and entered in; storage stays AD. */
+    calendar: z.enum(["AD", "BS"], { error: "Choose AD or BS." }).optional(),
+  })
+  .refine((input) => input.name !== undefined || input.calendar !== undefined, "Nothing to change.");
 
 export const invitationTokenSchema = z.strictObject({ token: tokenSchema });
 

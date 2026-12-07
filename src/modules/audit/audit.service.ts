@@ -21,6 +21,7 @@ export type AuditEventType =
   | "USER_ENABLED"
   | "ROLE_CHANGED"
   | "PERMISSION_CHANGED"
+  | "PERMISSION_OVERRIDE_CHANGED"
   | "ROLE_CREATED"
   | "ROLE_DELETED"
   | "SESSION_REVOKED"
@@ -28,6 +29,7 @@ export type AuditEventType =
   | "FABRIC_UPDATED"
   | "FABRIC_INWARD_POSTED"
   | "FABRIC_INWARD_REVERSED"
+  | "FABRIC_BILL_ADDED"
   | "FABRIC_STOCK_ADJUSTED"
   | "KARIGAR_CREATED"
   | "KARIGAR_UPDATED"
@@ -44,8 +46,14 @@ export type AuditEventType =
   | "CUTTING_REVERSED"
   | "JOGADI_CREATED"
   | "JOGADI_UPDATED"
+  | "TEAM_CREATED"
+  | "TEAM_UPDATED"
   | "STITCHING_ISSUED"
   | "STITCHING_ISSUE_REVERSED"
+  | "WASTAGE_ENTRY_POSTED"
+  | "WASTAGE_ENTRY_REVERSED"
+  | "IMPORT_POSTED"
+  | "IMPORT_REVERSED"
   | "STITCHING_RECEIVED"
   | "STITCHING_RECEIPT_REVERSED"
   | "REWORK_UPDATED"
@@ -58,6 +66,23 @@ export type AuditEventType =
   | "ARTICLE_DELETED"
   | "ARTICLES_MERGED"
   | "LEDGER_ENTRY_POSTED"
+  | "MONEY_KIND_SAVED"
+  | "SETTINGS_SAVED"
+  | "LOT_COST_ADDED"
+  | "LOT_COMPLETED"
+  | "LOT_REOPENED"
+  | "SEASON_STARTED"
+  | "SEASON_UPDATED"
+  | "SEASON_ENDED"
+  | "SEASON_REOPENED"
+  | "SEASON_RATE_SET"
+  | "LOT_COST_REMOVED"
+  | "APPROVAL_REQUESTED"
+  | "APPROVAL_APPROVED"
+  | "APPROVAL_REJECTED"
+  | "APPROVAL_CANCELLED"
+  | "STITCHING_RATE_SET"
+  | "PACKING_RATE_SET"
   | "LEDGER_ENTRY_REVERSED"
   | "KARIGAR_LOGIN_LINKED";
 
@@ -81,6 +106,7 @@ export async function recordAudit(db: Db, event: AuditEvent): Promise<void> {
       sessionId: event.sessionId ?? null,
       ipAddress: event.meta?.ip ?? null,
       userAgent: event.meta?.userAgent ?? null,
+      requestId: event.meta?.requestId ?? null,
       metadata: event.metadata ?? {},
     },
   });

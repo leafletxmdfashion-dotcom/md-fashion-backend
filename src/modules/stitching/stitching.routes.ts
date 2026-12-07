@@ -1,4 +1,5 @@
 import { Router, type Request, type RequestHandler } from "express";
+import { z } from "zod";
 
 import { label, REWORK_STATUS_LABEL } from "../../lib/labels";
 import { allRows, day, docNumber, sendCsv } from "../../lib/csv-export";
@@ -17,6 +18,7 @@ import {
   reworkListQuerySchema,
   reworkResolveSchema,
   reworkUpdateSchema,
+  setRateSchema,
   type IssueListQuery,
   type RejectListQuery,
   type ReworkListQuery,
@@ -89,7 +91,8 @@ export function stitchingRoutes(): Router {
   }) satisfies RequestHandler);
 
   router.get("/issues/:id", view, (async (req, res) => {
-    res.json({ success: true, data: { issue: await stitchingService.getIssue(idOf(req), showMoney(req)) } });
+    const { seasonId } = z.object({ seasonId: z.uuid().optional() }).parse(req.query);
+    res.json({ success: true, data: { issue: await stitchingService.getIssue(idOf(req), showMoney(req), seasonId) } });
   }) satisfies RequestHandler);
 
   router.post("/issues", requirePermission("stitching.issue"), (async (req, res) => {
@@ -98,8 +101,25 @@ export function stitchingRoutes(): Router {
     res.status(201).json({ success: true, data: { issues } });
   }) satisfies RequestHandler);
 
+  // Sets a pending rate or changes one; a change after pay was posted adjusts that pay.
+  router.post("/issues/:id/rate", requirePermission("rates.manage"), requirePermission("costing.view"), (async (
+    req,
+    res,
+  ) => {
+    const issue = await stitchingService.setRate(
+      actorOf(req),
+      idOf(req),
+      setRateSchema.parse(req.body),
+      clientMeta(req),
+    );
+
+    res.json({ success: true, data: { issue } });
+  }) satisfies RequestHandler);
+
   router.post("/issues/:id/reverse", requirePermission("stitching.reverse"), (async (req, res) => {
     const { reason } = reverseSchema.parse(req.body);
+
+
     const issue = await stitchingService.reverseIssue(actorOf(req), idOf(req), reason, clientMeta(req));
 
     res.json({ success: true, data: { issue } });
@@ -118,6 +138,8 @@ export function stitchingRoutes(): Router {
 
   router.post("/receipts/:id/reverse", requirePermission("stitching.reverse"), (async (req, res) => {
     const { reason } = reverseSchema.parse(req.body);
+
+
     const issue = await stitchingService.reverseReceipt(actorOf(req), idOf(req), reason, clientMeta(req));
 
     res.json({ success: true, data: { issue } });

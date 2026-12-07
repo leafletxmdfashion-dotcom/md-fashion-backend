@@ -1,0 +1,94 @@
+# App stack. One copy per environment on the server (/opt/md/live, /opt/md/dev),
+# each with its own .env (see .env.example). The shared edge proxy (edge/) serves both.
+
+x-hardened: &hardened
+  restart: unless-stopped
+  init: true
+  read_only: true
+  tmpfs: [/tmp]
+  cap_drop: [ALL]
+  security_opt: [no-new-privileges:true]
+
+services:
+  db:
+    image: postgres:18-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: garment
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?}
+      POSTGRES_DB: garment
+    volumes:
+      - pgdata:/var/lib/postgresql
+    shm_size: 256mb
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U garment -d garment"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks: [data]
+
+  # One-shot: applies pending migrations, then exits. The API only starts after it succeeds.
+  migrate:
+    <<: *hardened
+    image: ghcr.io/leafletxmdfashion-dotcom/md-fashion-backend:${TAG:?}
+    restart: "no"
+    command: ["node_modules/.bin/prisma", "migrate", "deploy"]
+    environment:
+      DATABASE_URL: postgresql://garment:${POSTGRES_PASSWORD}@db:5432/garment
+    depends_on:
+      db: { condition: service_healthy }
+    networks: [data]
+
+  api:
+    <<: *hardened
+    image: ghcr.io/leafletxmdfashion-dotcom/md-fashion-backend:${TAG:?}
+    environment:
+      NODE_ENV: production
+      LOG_LEVEL: ${LOG_LEVEL:-info}
+      CLIENT_URL: https://${DOMAIN:?}
+      DATABASE_URL: postgresql://garment:${POSTGRES_PASSWORD}@db:5432/garment
+      CSRF_SECRET: ${CSRF_SECRET:?}
+      # Requests arrive via Caddy -> web -> api, all on private Docker networks.
+      TRUST_PROXY: loopback,uniquelocal
+      MAIL_TRANSPORT: resend
+      MAIL_FROM: ${MAIL_FROM:?}
+      RESEND_API_KEY: ${RESEND_API_KEY:?}
+    depends_on:
+      migrate: { condition: service_completed_successfully }
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:5000/health"]
+      interval: 15s
+      timeout: 5s
+      start_period: 20s
+      retries: 3
+    networks: [data, app]
+
+  web:
+    <<: *hardened
+    image: ghcr.io/leafletxmdfashion-dotcom/md-fashion-frontend:${TAG:?}
+    tmpfs:
+      - /tmp
+      - /app/.next/cache:uid=1000,gid=1000
+    depends_on:
+      api: { condition: service_healthy }
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:3000/login"]
+      interval: 15s
+      timeout: 5s
+      start_period: 20s
+      retries: 3
+    networks:
+      app: {}
+      edge:
+        # Unique name for Caddy; both stacks share the edge network.
+        aliases: ["${COMPOSE_PROJECT_NAME:?}-web"]
+
+networks:
+  data:
+    internal: true # database: no internet access, not reachable from web or edge
+  app: {}
+  edge:
+    external: true
+
+volumes:
+  pgdata:

@@ -10,7 +10,7 @@ export const BATCH_STATUSES = ["DRAFT", "ISSUED", "FINALIZED", "REVERSED"] as co
 
 export const LOT_COLUMNS: ColumnSpecs = {
   lot: { type: "text", sql: "l.search_text", sortSql: "l.lot_key" },
-  date: { type: "date", sql: "l.production_date" },
+  date: { type: "date", sql: "l.production_date", seasonSql: "l.season_id" },
   article: { type: "text", sql: "lower(l.article_code || ' ' || l.article_name)", sortSql: "l.article_name" },
   fabric: { type: "text", sql: "f.search_text", sortSql: "f.name" },
   target: { type: "number", sql: "l.target_quantity" },
@@ -20,7 +20,7 @@ export const LOT_COLUMNS: ColumnSpecs = {
 
 export const BATCH_COLUMNS: ColumnSpecs = {
   number: { type: "number", sql: "b.number" },
-  date: { type: "date", sql: "b.cutting_date" },
+  date: { type: "date", sql: "b.cutting_date", seasonSql: "b.season_id", carried: "b.status = 'ISSUED'" },
   lot: { type: "text", sql: "l.search_text", sortSql: "l.lot_key" },
   master: { type: "text", sql: "lower(COALESCE(k.name, ''))", sortSql: "k.name" },
   pala: { type: "number", sql: "b.total_pala" },
@@ -214,7 +214,7 @@ function numberThaan<T extends { colours: { rolls: { thaan: string }[] }[] }>(dr
 /** What an article remembers as its cutting defaults. */
 export const markerDefaultsSchema = markerSchema.extend({ sizes: sizesSchema });
 
-const articleRef = z.union([
+export const articleRef = z.union([
   z.strictObject({ id: z.uuid("Choose an item.") }),
   z.strictObject({
     name: label(100, "item / design name"),
