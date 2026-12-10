@@ -1,5 +1,6 @@
 import { prisma, Prisma, transaction } from "../../db/prisma";
-import { factoryToday } from "../../lib/business-date";
+import { factoryToday, monthAt } from "../../lib/business-date";
+import type { Calendar } from "../../lib/calendar";
 import { AppError, ErrorCode, errors } from "../../lib/errors";
 import { columnFilters, contains, orderBy, page, where } from "../../lib/list-query";
 import { activeAtSeason, rateAtSeason } from "../../lib/season-query";
@@ -156,8 +157,10 @@ export const packingService = {
     };
   },
 
-  async summary(showMoney: boolean) {
+  /** Today's and this month's packing (the month in the user's calendar). */
+  async summary(showMoney: boolean, calendar: Calendar) {
     const today = factoryToday();
+    const month = monthAt(calendar, today);
 
     const [balances, [packed]] = await Promise.all([
       packingBalance(prisma),
@@ -172,11 +175,11 @@ export const packingService = {
         }[]
       >`
         SELECT COALESCE(sum(pieces) FILTER (WHERE pack_date = ${today}::date), 0)::int AS today,
-               COALESCE(sum(pieces) FILTER (WHERE pack_date >= date_trunc('month', ${today}::date)), 0)::int AS month,
+               COALESCE(sum(pieces) FILTER (WHERE pack_date BETWEEN ${month.from}::date AND ${month.to}::date), 0)::int AS month,
                COALESCE(sum(pieces), 0)::int AS total,
                count(*) FILTER (WHERE pack_date = ${today}::date)::int AS entries_today,
                count(DISTINCT COALESCE(team_id, packer_id)) FILTER (WHERE pack_date = ${today}::date)::int AS packers_today,
-               COALESCE(sum(earning) FILTER (WHERE pack_date >= date_trunc('month', ${today}::date)), 0)::text AS earning_month
+               COALESCE(sum(earning) FILTER (WHERE pack_date BETWEEN ${month.from}::date AND ${month.to}::date), 0)::text AS earning_month
         FROM packing_entries WHERE status = 'POSTED'`,
     ]);
 

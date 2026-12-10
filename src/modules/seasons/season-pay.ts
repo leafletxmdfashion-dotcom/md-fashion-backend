@@ -51,7 +51,8 @@ async function seasonDates(db: Db, seasonId: string): Promise<SeasonDates> {
     name: season.name,
     status: season.status,
     from: day(season.startDate),
-    to: season.endDate ? day(season.endDate) : factoryToday(),
+    // While open: to today, or to its start day when it starts in the future.
+    to: season.endDate ? day(season.endDate) : [day(season.startDate), factoryToday()].sort().at(-1)!,
   };
 }
 
@@ -551,7 +552,8 @@ export async function unsettleSeason(tx: Tx, actor: AuthContext, seasonId: strin
       await tx.karigarLedgerEntry.create({
         data: {
           karigarId: earning.karigarId,
-          entryDate: new Date(factoryToday()),
+          // Today, or the settled day if that is later (a season ended ahead of time): inside the reopened season.
+          entryDate: earning.entryDate > new Date(factoryToday()) ? earning.entryDate : new Date(factoryToday()),
           type: "EARNING_REVERSAL",
           payMode: "SEASONAL",
           quantity: earning.quantity.negated(),

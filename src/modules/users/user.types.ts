@@ -1,6 +1,6 @@
 import type { Permission, RoleRef } from "../permissions/permission.types";
 import { env } from "../../config/env";
-import type { AuthContext, UserStatus } from "../sessions/session.types";
+import type { AuthContext, Calendar, UserStatus } from "../sessions/session.types";
 
 /** The only user shape that leaves the API for the signed-in user. */
 export interface CurrentUserDto {
@@ -15,6 +15,8 @@ export interface CurrentUserDto {
   mustChangePassword: boolean;
   /** The staff / karigar record this login belongs to (their own ledger), if any. */
   karigarId: string | null;
+  /** The calendar this user sees and enters dates in (AD or BS); the API always speaks AD. */
+  calendar: Calendar;
   /** Lets the client sign out exactly when the server will stop accepting the session. */
   session: { expiresAt: Date; idleTimeoutMinutes: number };
 }
@@ -56,6 +58,7 @@ export function toCurrentUserDto({ user, expiresAt }: AuthContext): CurrentUserD
     permissions: [...user.permissions].sort(),
     mustChangePassword: user.mustChangePassword,
     karigarId: user.karigarId,
+    calendar: user.calendar,
     session: { expiresAt, idleTimeoutMinutes: env.SESSION_IDLE_TIMEOUT_MINUTES },
   };
 }

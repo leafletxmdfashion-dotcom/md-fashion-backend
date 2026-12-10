@@ -2,12 +2,12 @@ import { Router, type Request, type RequestHandler } from "express";
 import { z } from "zod";
 
 import { prisma, Prisma } from "../../db/prisma";
-import { factoryToday } from "../../lib/business-date";
+import { factoryToday, monthAt } from "../../lib/business-date";
 import { sendCsv } from "../../lib/csv-export";
 import { errors } from "../../lib/errors";
 import { CATEGORY_LABEL, label } from "../../lib/labels";
 import { activeAtSeason, billedAtSeason, rateAtSeason, throughSeason } from "../../lib/season-query";
-import { actorOf, can } from "../../lib/request";
+import { actorOf, calendarOf, can } from "../../lib/request";
 import { dashboardQuerySchema, reportsOverviewService } from "../dashboard/dashboard";
 import { requireAuth } from "../auth/auth.middleware";
 import { stockValues } from "../godown/godown.service";
@@ -673,13 +673,10 @@ const filterSchema = z
     lotId: z.uuid().optional(),
     seasonId: z.uuid().optional(),
   })
-  .transform((value) => ({
-    from: value.from ?? `${factoryToday().slice(0, 8)}01`,
-    to: value.to ?? factoryToday(),
-    lotId: value.lotId,
-    seasonId: value.seasonId,
-  }))
-  .refine((value) => value.from <= value.to, { message: "The start date is after the end date.", path: ["from"] });
+  .refine((value) => !value.from || !value.to || value.from <= value.to, {
+    message: "The start date is after the end date.",
+    path: ["from"],
+  });
 
 /** The report and the columns this person may see. */
 function open(req: Request) {
@@ -694,7 +691,13 @@ function open(req: Request) {
 
 async function run(req: Request) {
   const { report, columns } = open(req);
-  const filters = filterSchema.parse(req.query);
+  const query = filterSchema.parse(req.query);
+  // Left out: this month so far, in the user's calendar.
+  const filters = {
+    ...query,
+    from: query.from ?? monthAt(calendarOf(req)).from,
+    to: query.to ?? factoryToday(),
+  };
   const keys = new Set(columns.map((column) => column.key));
   const rows = (await report.rows(filters)).map((row) =>
     Object.fromEntries(Object.entries(row).filter(([key]) => keys.has(key))),
@@ -735,7 +738,8 @@ export function reportRoutes(): Router {
   router.get("/overview", (async (req, res) => {
     const today = factoryToday();
     const query = dashboardQuerySchema.parse({
-      from: typeof req.query.from === "string" ? req.query.from : `${today.slice(0, 7)}-01`,
+      // Default: this month so far, in the user's calendar.
+      from: typeof req.query.from === "string" ? req.query.from : monthAt(calendarOf(req), today).from,
       to: typeof req.query.to === "string" ? req.query.to : today,
       seasonId: typeof req.query.seasonId === "string" ? req.query.seasonId : undefined,
     });

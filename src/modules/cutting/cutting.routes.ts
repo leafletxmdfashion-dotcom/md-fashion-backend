@@ -3,7 +3,7 @@ import { Router, type Request, type RequestHandler } from "express";
 import { allRows, docNumber, sendCsv } from "../../lib/csv-export";
 import { BATCH_STATUS_LABEL, label, unitShort } from "../../lib/labels";
 import { errors } from "../../lib/errors";
-import { actorOf, can, clientMeta } from "../../lib/request";
+import { actorOf, calendarOf, can, clientMeta } from "../../lib/request";
 import { requireAuth } from "../auth/auth.middleware";
 import { requirePermission } from "../permissions/permission.middleware";
 import {
@@ -38,7 +38,7 @@ export function lotRoutes(): Router {
     // SAFETY: column params are validated by the schema; their keys are dynamic.
     const query = lotListQuerySchema.parse(req.query) as LotListQuery;
 
-    res.json({ success: true, data: await lotService.list(query) });
+    res.json({ success: true, data: await lotService.list(query, calendarOf(req)) });
   }) satisfies RequestHandler);
 
   router.get("/:id", view, (async (req, res) => {

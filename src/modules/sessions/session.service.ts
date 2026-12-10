@@ -77,6 +77,7 @@ export const sessionService = {
         phone: row.phone,
         mustChangePassword: row.must_change_password,
         karigarId: row.karigar_id,
+        calendar: row.calendar,
         name: row.name,
         status: row.status,
         role: { key: row.role_key, name: row.role_name, rank: row.role_rank },

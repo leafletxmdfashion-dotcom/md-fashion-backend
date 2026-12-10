@@ -2,10 +2,11 @@ import { Router, type Request, type RequestHandler } from "express";
 import { z } from "zod";
 
 import { isUniqueViolation, prisma, Prisma, transaction } from "../../db/prisma";
-import { factoryToday } from "../../lib/business-date";
+import { monthAt } from "../../lib/business-date";
+import type { Calendar } from "../../lib/calendar";
 import { AppError, ErrorCode, errors } from "../../lib/errors";
 import { karigarCode } from "../../lib/labels";
-import { actorOf, clientMeta } from "../../lib/request";
+import { actorOf, calendarOf, clientMeta } from "../../lib/request";
 import { recordAudit } from "../audit/audit.service";
 import { requireAuth } from "../auth/auth.middleware";
 import { requireAnyPermission, requirePermission } from "../permissions/permission.middleware";
@@ -77,9 +78,9 @@ interface TeamWork {
   packedThisMonth: number;
 }
 
-/** Work figures per team: pieces a Jogadi holds, pieces a packing team packed this month. */
-async function teamWork(id: string | null): Promise<Map<string, TeamWork>> {
-  const month = factoryToday().slice(0, 7) + "-01";
+/** Work figures per team: pieces a Jogadi holds, pieces a packing team packed this month (user's calendar). */
+async function teamWork(id: string | null, calendar: Calendar): Promise<Map<string, TeamWork>> {
+  const month = monthAt(calendar);
   const [held, packed] = await Promise.all([
     prisma.$queryRaw<{ team_id: string; pieces: number }[]>`
       SELECT i.team_id, sum(l.quantity - l.received)::int AS pieces
@@ -88,7 +89,7 @@ async function teamWork(id: string | null): Promise<Map<string, TeamWork>> {
       GROUP BY i.team_id`,
     prisma.$queryRaw<{ team_id: string; pieces: number }[]>`
       SELECT team_id, sum(pieces)::int AS pieces FROM packing_entries
-      WHERE status = 'POSTED' AND team_id IS NOT NULL AND pack_date >= ${month}::date
+      WHERE status = 'POSTED' AND team_id IS NOT NULL AND pack_date BETWEEN ${month.from}::date AND ${month.to}::date
         AND (${id}::uuid IS NULL OR team_id = ${id}::uuid)
       GROUP BY team_id`,
   ]);
@@ -106,10 +107,10 @@ async function teamWork(id: string | null): Promise<Map<string, TeamWork>> {
   return work;
 }
 
-async function teamDto(id: string) {
+async function teamDto(id: string, calendar: Calendar = "AD") {
   const [team, work] = await Promise.all([
     prisma.jogadiTeam.findUnique({ where: { id }, include: { members: MEMBER_SELECT } }),
-    teamWork(id),
+    teamWork(id, calendar),
   ]);
 
   if (!team) throw errors.notFound("Team");
@@ -190,8 +191,8 @@ async function assertMembers(tx: Pick<typeof prisma, "karigar">, input: TeamInpu
 
 export const teamService = {
   // ponytail: teams are a small master list, returned whole; page it if a factory ever has hundreds.
-  async list(filter: { activeOnly: boolean; kind: TeamKind | undefined }): Promise<TeamDto[]> {
-    const [teams, work] = await Promise.all([findTeams(filter), teamWork(null)]);
+  async list(filter: { activeOnly: boolean; kind: TeamKind | undefined }, calendar: Calendar = "AD"): Promise<TeamDto[]> {
+    const [teams, work] = await Promise.all([findTeams(filter), teamWork(null, calendar)]);
 
     return teams.map((team) => toDto(team, work.get(team.id)));
   },
@@ -229,7 +230,7 @@ export const teamService = {
         return team.id;
       });
 
-      return await teamDto(id);
+      return await teamDto(id, actor.user.calendar);
     } catch (error) {
       throw isUniqueViolation(error) ? duplicateName() : error;
     }
@@ -292,7 +293,7 @@ export const teamService = {
         });
       });
 
-      return await teamDto(id);
+      return await teamDto(id, actor.user.calendar);
     } catch (error) {
       throw isUniqueViolation(error) ? duplicateName() : error;
     }
@@ -314,13 +315,13 @@ export function teamRoutes(): Router {
     const query = z
       .object({ active: z.enum(["true", "false"]).optional(), kind: z.enum(TEAM_KINDS).optional() })
       .parse(req.query);
-    const teams = await teamService.list({ activeOnly: query.active === "true", kind: query.kind });
+    const teams = await teamService.list({ activeOnly: query.active === "true", kind: query.kind }, calendarOf(req));
 
     res.json({ success: true, data: { teams } });
   }) satisfies RequestHandler);
 
   router.get("/:id", view, (async (req, res) => {
-    res.json({ success: true, data: { team: await teamService.get(idOf(req)) } });
+    res.json({ success: true, data: { team: await teamService.get(idOf(req), calendarOf(req)) } });
   }) satisfies RequestHandler);
 
   router.post("/", manage, (async (req, res) => {

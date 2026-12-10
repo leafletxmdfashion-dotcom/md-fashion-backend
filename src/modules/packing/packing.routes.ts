@@ -3,7 +3,7 @@ import { Router, type Request, type RequestHandler } from "express";
 import { z } from "zod";
 
 import { allRows, docNumber, sendCsv } from "../../lib/csv-export";
-import { actorOf, can, clientMeta } from "../../lib/request";
+import { actorOf, calendarOf, can, clientMeta } from "../../lib/request";
 import { queryRows, rowQueryFields, type RowQuery, type RowSpecs } from "../../lib/row-query";
 import { requireAuth } from "../auth/auth.middleware";
 import { requirePermission } from "../permissions/permission.middleware";
@@ -133,7 +133,7 @@ export function packingRoutes(): Router {
   }) satisfies RequestHandler);
 
   router.get("/summary", view, (async (req, res) => {
-    res.json({ success: true, data: await packingService.summary(showMoney(req)) });
+    res.json({ success: true, data: await packingService.summary(showMoney(req), calendarOf(req)) });
   }) satisfies RequestHandler);
 
   router.get("/entries", view, (async (req, res) => {

@@ -1,5 +1,6 @@
 import { prisma, Prisma, transaction } from "../../db/prisma";
-import { FACTORY_TIME_ZONE, factoryToday } from "../../lib/business-date";
+import { FACTORY_TIME_ZONE, factoryToday, monthAt } from "../../lib/business-date";
+import type { Calendar } from "../../lib/calendar";
 import { AppError, ErrorCode, errors } from "../../lib/errors";
 import { columnFilters, contains, orderBy, page, where } from "../../lib/list-query";
 import { activeAtSeason, throughSeason } from "../../lib/season-query";
@@ -274,7 +275,8 @@ export const godownService = {
    * still in production, waiting to pack, packed, dispatched and in the godown, with each
    * size's net in, out and balance. The Godown screen lists these; one item opens its page.
    */
-  async stock(query: StockQuery) {
+  /** Stock per item, with this month's in and out (the month in the user's calendar). */
+  async stock(query: StockQuery, calendar: Calendar = "AD") {
     const asOf = query.asOf;
     // As of a past day: items that had godown stock moving by then.
     const clauses: Prisma.Sql[] = [
@@ -289,7 +291,7 @@ export const godownService = {
     if (query.inStock === "true") clauses.push(Prisma.sql`COALESCE(s.balance, 0) > 0`);
 
     const end = asOf ?? factoryToday();
-    const month = query.from ?? end.slice(0, 7) + "-01";
+    const month = query.from ?? monthAt(calendar, end).from;
 
     const items = Prisma.sql`
       WITH f AS (

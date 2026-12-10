@@ -16,6 +16,14 @@ datasource db {
   provider = "postgresql"
 }
 
+/// The calendar a user sees and enters dates in. Dates are always stored as AD (Gregorian).
+enum Calendar {
+  AD
+  BS
+
+  @@map("calendar")
+}
+
 enum UserStatus {
   ACTIVE
   INVITED
@@ -77,6 +85,8 @@ model User {
   passwordChangedAt    DateTime?                @map("password_changed_at") @db.Timestamptz(6)
   /// Set when an admin chose the password; every API call except changing it is refused until it is changed.
   mustChangePassword   Boolean                  @default(false) @map("must_change_password")
+  /// How this user sees and enters dates: AD (Gregorian) or BS (Bikram Sambat). Storage stays AD.
+  calendar             Calendar                 @default(AD)
   createdById          String?                  @map("created_by") @db.Uuid
   createdAt            DateTime                 @default(now()) @map("created_at") @db.Timestamptz(6)
   updatedAt            DateTime                 @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(6)

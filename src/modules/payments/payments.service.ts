@@ -1,7 +1,8 @@
 import { randomUUID } from "node:crypto";
 
 import { prisma, Prisma, transaction } from "../../db/prisma";
-import { factoryToday } from "../../lib/business-date";
+import { factoryToday, monthAt } from "../../lib/business-date";
+import type { Calendar } from "../../lib/calendar";
 import { AppError, ErrorCode, errors } from "../../lib/errors";
 import { columnFilters, contains, orderBy, page, where } from "../../lib/list-query";
 import { recordAudit } from "../audit/audit.service";
@@ -206,7 +207,8 @@ async function ledger(query: LedgerQuery) {
 
 export const paymentsService = {
   /** Everyone with their balance and what it is made of; filters by balance state too. */
-  async people(query: PeopleQuery) {
+  /** People with balances, and this month's money (the month in the user's calendar). */
+  async people(query: PeopleQuery, calendar: Calendar = "AD") {
     const clauses = columnFilters(PEOPLE_COLUMNS, query);
 
     if (query.search) clauses.push(Prisma.sql`k.search_text LIKE ${contains(query.search)}`);
@@ -224,7 +226,7 @@ export const paymentsService = {
     const filter = where(clauses);
     const from = Prisma.sql`FROM karigars k LEFT JOIN (${TOTALS(undefined, query.asOf, undefined, query.seasonId)}) t ON t.karigar_id = k.id`;
     const end = query.asOf ?? factoryToday();
-    const month = query.from ?? `${end.slice(0, 7)}-01`;
+    const month = query.from ?? monthAt(calendar, end).from;
 
     const [rows, [count], [summary]] = await Promise.all([
       prisma.$queryRaw<

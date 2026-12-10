@@ -2,7 +2,7 @@ import { Router, type Request, type RequestHandler } from "express";
 import { z } from "zod";
 
 import { allRows, day, docNumber, EXPORT_MAX, sendCsv } from "../../lib/csv-export";
-import { actorOf, can, clientMeta } from "../../lib/request";
+import { actorOf, calendarOf, can, clientMeta } from "../../lib/request";
 import { queryRows, rowQueryFields, type RowQuery, type RowSpecs } from "../../lib/row-query";
 import { requireAuth } from "../auth/auth.middleware";
 import { requirePermission } from "../permissions/permission.middleware";
@@ -93,7 +93,7 @@ async function stockRows(req: Request) {
     from: query.from,
     page: 1,
     pageSize: EXPORT_MAX + 1,
-  });
+  }, calendarOf(req));
   // Stock at cost is money: without costing.view it is never sent, nor sortable.
   const items = can(req, "costing.view")
     ? data.items

@@ -4,7 +4,8 @@ import { Router, type Request, type RequestHandler } from "express";
 import { z } from "zod";
 
 import { prisma, Prisma, transaction } from "../../db/prisma";
-import { businessDate, factoryToday } from "../../lib/business-date";
+import { businessDate, calendarAt, factoryToday, monthKeySql } from "../../lib/business-date";
+import { lastMonths, type Calendar } from "../../lib/calendar";
 import { allRows, sendCsv } from "../../lib/csv-export";
 import { errors } from "../../lib/errors";
 import {
@@ -16,7 +17,7 @@ import {
   type ColumnQuery,
   type ColumnSpecs,
 } from "../../lib/list-query";
-import { actorOf, clientMeta } from "../../lib/request";
+import { actorOf, calendarOf, clientMeta } from "../../lib/request";
 import { activeAtSeason, throughSeason } from "../../lib/season-query";
 import { recordAudit } from "../audit/audit.service";
 import { requireAuth } from "../auth/auth.middleware";
@@ -275,24 +276,19 @@ async function list(query: LotListQuery) {
   return { lots: rows.map(summary), total: count!.total, totalCost: money(count!.cost) };
 }
 
-/** First day of the month, `back` months before this one, as YYYY-MM-DD. */
-function monthStart(today: string, back: number): string {
-  const [year, month] = today.split("-").map(Number) as [number, number];
-  const date = new Date(Date.UTC(year, month - 1 - back, 1));
-
-  return date.toISOString().slice(0, 10);
-}
-
 /**
  * Stats and charts for the lots matching the list's filters: totals, cost by group, lots by status
  * (for the tabs, ignoring the status filter) and cost posted per month over the last 12 months.
  */
-async function overview(query: LotListQuery) {
+async function overview(query: LotListQuery, userCalendar: Calendar) {
   const filter = lotFilter(query);
   const seasonId = typeof query.seasonId === "string" ? query.seasonId : undefined;
   // The trend ends at the end of the date filter (a past season), else today.
   const today = typeof query.dateTo === "string" && query.dateTo < factoryToday() ? query.dateTo : factoryToday();
-  const from = monthStart(today, 11);
+  // The 12 months (in the user's calendar) ending with today's.
+  const calendar = calendarAt(userCalendar, today);
+  const periods = lastMonths(today, 12, calendar);
+  const from = periods[0]!.from;
   const [[totals], statuses, months] = await Promise.all([
     prisma.$queryRaw<
       {
@@ -330,7 +326,7 @@ async function overview(query: LotListQuery) {
       SELECT t.status, count(*)::int AS lots FROM (${lotRows(seasonId)}) t ${lotFilter(query, { withStatus: false })}
       GROUP BY t.status`,
     prisma.$queryRaw<({ month: string } & Record<string, string>)[]>`
-      SELECT to_char(date_trunc('month', c.entry_date), 'YYYY-MM') AS month,
+      SELECT ${monthKeySql(Prisma.sql`c.entry_date`, periods)} AS month,
              ${Prisma.raw(
                COST_GROUPS.map(
                  (group) =>
@@ -352,8 +348,7 @@ async function overview(query: LotListQuery) {
     OTHER_DIRECT: t.other_direct,
   };
   const byMonth = new Map(months.map((row) => [row.month, row]));
-  const trend = Array.from({ length: 12 }, (_, index) => {
-    const month = monthStart(today, 11 - index).slice(0, 7);
+  const trend = periods.map(({ key: month }) => {
     const row = byMonth.get(month);
     const groups = Object.fromEntries(
       COST_GROUPS.map((group) => [group.key, money(row?.[group.key.toLowerCase()] ?? 0)]),
@@ -383,6 +378,8 @@ async function overview(query: LotListQuery) {
       LOT_STATUSES.map((status) => [status, statuses.find((row) => row.status === status)?.lots ?? 0]),
     ) as Record<(typeof LOT_STATUSES)[number], number>,
     trend,
+    /** The calendar the trend's month keys are in (the user's). */
+    calendar,
   };
 }
 
@@ -752,7 +749,7 @@ export function costingRoutes(): Router {
   }) satisfies RequestHandler);
 
   router.get("/overview", view, (async (req, res) => {
-    res.json({ success: true, data: await overview(listQuery(req)) });
+    res.json({ success: true, data: await overview(listQuery(req), calendarOf(req)) });
   }) satisfies RequestHandler);
 
   router.get("/lots/export", view, (async (req, res) => {

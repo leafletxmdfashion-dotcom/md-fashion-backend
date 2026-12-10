@@ -2,7 +2,8 @@ import { Router, type Request, type RequestHandler } from "express";
 import { z } from "zod";
 
 import { prisma, Prisma, transaction } from "../../db/prisma";
-import { businessDate, factoryToday } from "../../lib/business-date";
+import { factoryToday } from "../../lib/business-date";
+import { formatDay } from "../../lib/calendar";
 import { AppError, ErrorCode, errors } from "../../lib/errors";
 import { actorOf, can, clientMeta } from "../../lib/request";
 import { activeAtSeason } from "../../lib/season-query";
@@ -44,13 +45,24 @@ const notes = z
   .nullish()
   .transform((value) => value || null);
 
-export const startSchema = z.strictObject({ name, startDate: businessDate, notes });
+/**
+ * When a season starts: any real date, past or future. Only the last season's end limits it (see
+ * start); work dated before a future start is refused until that day comes.
+ */
+const seasonStart = z.iso.date("Enter a valid date.");
 
-export const updateSchema = z.strictObject({ name: name.optional(), notes: notes.optional() });
+export const startSchema = z.strictObject({ name, startDate: seasonStart, notes });
+
+export const updateSchema = z.strictObject({
+  name: name.optional(),
+  notes: notes.optional(),
+  /** Corrects when the open season started (see update for the limits). */
+  startDate: seasonStart.optional(),
+});
 
 export const endSchema = z.strictObject({
-  /** Usually left out: the season ends today. */
-  endDate: businessDate.optional(),
+  /** Any day on or after the start, past or future. Left out: today, or the start day if that is later. */
+  endDate: z.iso.date("Enter a valid date.").optional(),
   /** Pay cutting masters for pieces not yet stitched at the cut count. */
   payAtCut: z.boolean().optional(),
 });
@@ -98,8 +110,8 @@ function dto(row: SeasonRow) {
     status: row.status as "OPEN" | "CLOSED",
     startDate: start,
     endDate: end,
-    /** Days the season ran (to today while open), counting both ends. */
-    days: daysBetween(start, end ?? today) + 1,
+    /** Days the season ran (to today while open), counting both ends; 0 before a future start. */
+    days: Math.max(0, daysBetween(start, end ?? today) + 1),
     notes: row.notes,
     startedBy: row.started_by,
     startedAt: row.started_at,
@@ -109,6 +121,13 @@ function dto(row: SeasonRow) {
     figures: row.closing,
   };
 }
+
+/** The last day of a season: its end date, or while open, today (its start day if that is later). */
+const lastDayOf = (season: { startDate: string; endDate: string | null }) => {
+  const today = factoryToday();
+
+  return season.endDate ?? (season.startDate > today ? season.startDate : today);
+};
 
 /** First and last dates anything was posted on (from a date, when given). */
 async function activity(db: Tx | typeof prisma, from?: string) {
@@ -125,7 +144,7 @@ async function list() {
     prisma.$queryRaw<SeasonRow[]>`${SEASON_SELECT} ORDER BY s.number DESC`,
     activity(prisma),
   ]);
-  const seasons = rows.map(dto);
+  const seasons = (await Promise.all(rows.map(withFabricUnits))).map(dto);
   const last = seasons.find((season) => season.status === "CLOSED");
   // Adjacent seasons can share a date; postings retain the season that accepted them.
   const suggested = last ? last.endDate! : (posted.first ?? today);
@@ -151,7 +170,7 @@ async function get(id: string) {
 
   if (!row) throw errors.notFound("Season");
 
-  return dto(row);
+  return dto(await withFabricUnits(row));
 }
 
 // ── Writes ─────────────────────────────────────────────────────────────────
@@ -177,14 +196,13 @@ async function start(actor: AuthContext, input: z.infer<typeof startSchema>, met
 
     await assertNameFree(tx, input.name);
 
-    const last = await tx.season.findFirst({
-      where: { status: "CLOSED" },
-      orderBy: [{ endDate: "desc" }, { number: "desc" }],
-      select: { name: true, endDate: true },
-    });
+    const last = await lastClosed(tx);
 
     if (last && input.startDate < day(last.endDate)!) {
-      throw fieldError("startDate", `${last.name} ran until ${day(last.endDate)}. Start the next season on or after that date.`);
+      throw fieldError(
+        "startDate",
+        `${last.name} ran until ${formatDay(day(last.endDate)!, "AD")}. Start the next season on or after that date.`,
+      );
     }
 
     const created = await tx.season.create({
@@ -211,7 +229,19 @@ async function start(actor: AuthContext, input: z.infer<typeof startSchema>, met
   return get(id);
 }
 
-/** Renames the open season or changes its notes; when it started is fixed. */
+/** The season that ended last: the next one cannot start before its end. */
+const lastClosed = (tx: Tx) =>
+  tx.season.findFirst({
+    where: { status: "CLOSED" },
+    orderBy: [{ endDate: "desc" }, { number: "desc" }],
+    select: { name: true, endDate: true },
+  });
+
+/**
+ * Renames the open season, changes its notes, or corrects when it started. A new start may not
+ * come before the last season's end, nor after work already posted in this season (that work
+ * would fall outside it). Moving the first season earlier claims the records it now covers.
+ */
 async function update(actor: AuthContext, id: string, input: z.infer<typeof updateSchema>, meta: ClientMeta) {
   await transaction(async (tx) => {
     await lockSeasons(tx);
@@ -224,17 +254,50 @@ async function update(actor: AuthContext, id: string, input: z.infer<typeof upda
 
     if (input.name !== undefined) await assertNameFree(tx, input.name, id);
 
+    const oldStart = day(season.startDate)!;
+    const newStart = input.startDate !== undefined && input.startDate !== oldStart ? input.startDate : null;
+    const last = newStart ? await lastClosed(tx) : null;
+
+    if (newStart && last && newStart < day(last.endDate)!) {
+      throw fieldError(
+        "startDate",
+        `${last.name} ran until ${formatDay(day(last.endDate)!, "AD")}. Start this season on or after that date.`,
+      );
+    }
+
+    if (newStart && newStart > oldStart) {
+      const [posted] = await tx.$queryRaw<{ first: Date | null }[]>`
+        SELECT min(day) AS first FROM season_activity_dates WHERE season_id = ${id}::uuid AND day < ${newStart}::date`;
+
+      if (posted?.first) {
+        throw fieldError(
+          "startDate",
+          `Work in ${season.name} is dated ${formatDay(day(posted.first)!, "AD")}. Start the season on or before that date.`,
+        );
+      }
+    }
+
     await tx.season.update({
       where: { id },
       data: {
         ...(input.name !== undefined ? { name: input.name } : {}),
         ...(input.notes !== undefined ? { notes: input.notes } : {}),
+        ...(newStart ? { startDate: new Date(newStart) } : {}),
       },
     });
+
+    // The first season, moved earlier, takes in the earlier records it now covers.
+    if (newStart && newStart < oldStart && !last && (await tx.season.count()) === 1) {
+      await tx.$executeRaw`SELECT assign_first_season_postings(${id}::uuid)`;
+    }
     await recordAudit(tx, {
       type: "SEASON_UPDATED",
       ...audit(actor, meta),
-      metadata: { seasonId: id, fields: Object.keys(input) },
+      metadata: {
+        seasonId: id,
+        fields: Object.keys(input),
+        ...(newStart ? { startDateFrom: oldStart, startDateTo: newStart } : {}),
+      },
     });
   });
 
@@ -253,17 +316,24 @@ async function end(actor: AuthContext, id: string, input: z.infer<typeof endSche
     if (season.status !== "OPEN") throw errors.conflict(`${season.name} has already ended.`);
 
     const startDate = day(season.startDate)!;
-    const endDate = input.endDate ?? factoryToday();
+    const endDate = input.endDate ?? lastDayOf({ startDate, endDate: null });
 
+    // Past or future is fine; a season's days only run forwards from its start.
     if (endDate < startDate) {
-      throw fieldError("endDate", `${season.name} started on ${startDate}; it cannot end before that.`);
+      throw fieldError(
+        "endDate",
+        `${season.name} starts on ${formatDay(startDate, "AD")}. Choose that day or a later one to end it on, or change its start first.`,
+      );
     }
 
     // Everything posted in the season must stay inside it.
     const { last } = await activity(tx, startDate);
 
     if (last && last > endDate) {
-      throw fieldError("endDate", `Work is posted up to ${last}. End the season on or after that date.`);
+      throw fieldError(
+        "endDate",
+        `Work in ${season.name} is dated up to ${formatDay(last, "AD")}. End the season on or after that date.`,
+      );
     }
 
     const blockers = await closeBlockers(tx, id, startDate, endDate);
@@ -360,6 +430,43 @@ async function closeBlockers(db: Tx | typeof prisma, seasonId: string, from: str
  * What a season did and what it hands on: work done in it, and stock, work in hand and balances as
  * they stood on its last day. Saved when it ends; worked out live for the open season.
  */
+/** Fabric by unit (KG, METER): bought and used in the season, and in store at its end. Never added across units. */
+async function fabricByUnit(db: Tx | typeof prisma, seasonId: string, from: string, to: string) {
+  // numeric sums come back as Decimal, hence Number() below
+  const rows = await db.$queryRaw<
+    { unit: string; bought: Prisma.Decimal; used: Prisma.Decimal; left: Prisma.Decimal }[]
+  >`
+    SELECT f.unit,
+           COALESCE(sum(m.qty_in) FILTER (WHERE m.type = 'PURCHASE_IN' AND m.season_id = ${seasonId}::uuid
+                    AND m.movement_date BETWEEN ${from}::date AND ${to}::date), 0)
+             - COALESCE(sum(m.qty_out) FILTER (WHERE m.type = 'PURCHASE_REVERSAL' AND m.season_id = ${seasonId}::uuid
+                    AND m.movement_date BETWEEN ${from}::date AND ${to}::date), 0) AS bought,
+           -COALESCE(sum(m.qty_in - m.qty_out) FILTER (WHERE m.type LIKE 'CUTTING%' AND m.season_id = ${seasonId}::uuid
+                    AND m.movement_date BETWEEN ${from}::date AND ${to}::date), 0) AS used,
+           COALESCE(sum(m.qty_in - m.qty_out) FILTER (WHERE (m.season_id IN (SELECT id FROM seasons WHERE number <= (SELECT number FROM seasons WHERE id = ${seasonId}::uuid)) OR m.season_id IS NULL) AND m.movement_date <= ${to}::date), 0) AS left
+      FROM fabric_movements m JOIN fabrics f ON f.id = m.fabric_id
+     GROUP BY f.unit
+     ORDER BY f.unit`;
+
+  return rows
+    .map((line) => ({ unit: line.unit, bought: Number(line.bought), used: Number(line.used), left: Number(line.left) }))
+    .filter((line) => line.bought !== 0 || line.used !== 0 || line.left !== 0);
+}
+
+/**
+ * Seasons closed before fabric was saved per unit: work it out from their dates (locked, so it
+ * matches what was there when they ended).
+ */
+// ponytail: computed on each read, not saved back (a closed season's row is locked); a few seasons a year.
+async function withFabricUnits(row: SeasonRow): Promise<SeasonRow> {
+  // Partial: old saved JSON lacks `fabric` even though Figures says it is always there.
+  if (!row.closing || (row.closing as Partial<Figures>).fabric || !row.end_date) return row;
+
+  const fabric = await fabricByUnit(prisma, row.id, day(row.start_date)!, day(row.end_date)!);
+
+  return { ...row, closing: { ...row.closing, fabric } };
+}
+
 async function figures(db: Tx | typeof prisma, seasonId: string, from: string, to: string) {
   const throughSeason = Prisma.sql`(season_id IN (SELECT id FROM seasons WHERE number <= (SELECT number FROM seasons WHERE id = ${seasonId}::uuid)) OR season_id IS NULL)`;
   const [row] = await db.$queryRaw<Record<string, string>[]>`
@@ -372,8 +479,11 @@ async function figures(db: Tx | typeof prisma, seasonId: string, from: string, t
       (SELECT COALESCE(sum(qty_in - qty_out), 0) FROM fabric_movements WHERE ${throughSeason} AND movement_date <= ${to}::date)::text AS fabric_left,
       (SELECT COALESCE(sum(total_accepted_pieces), 0) FROM cutting_batches
          WHERE status = 'FINALIZED' AND season_id = ${seasonId}::uuid AND cutting_date BETWEEN ${from}::date AND ${to}::date)::text AS cut,
-      (SELECT COALESCE(sum(good), 0) FROM stitching_receipts
-         WHERE status = 'POSTED' AND season_id = ${seasonId}::uuid AND receipt_date BETWEEN ${from}::date AND ${to}::date)::text AS stitched,
+      -- Good pieces: Good from stitching plus pieces put right in rework (as the dashboard counts them).
+      ((SELECT COALESCE(sum(good), 0) FROM stitching_receipts
+         WHERE status = 'POSTED' AND season_id = ${seasonId}::uuid AND receipt_date BETWEEN ${from}::date AND ${to}::date)
+       + (SELECT COALESCE(sum(recovered), 0) FROM rework_resolutions
+         WHERE season_id = ${seasonId}::uuid AND resolved_on BETWEEN ${from}::date AND ${to}::date))::text AS stitched,
       (SELECT COALESCE(sum(pieces), 0) FROM packing_entries
          WHERE status = 'POSTED' AND season_id = ${seasonId}::uuid AND pack_date BETWEEN ${from}::date AND ${to}::date)::text AS packed,
       (SELECT COALESCE(sum(qty_out) FILTER (WHERE type = 'DISPATCH'), 0)
@@ -387,8 +497,11 @@ async function figures(db: Tx | typeof prisma, seasonId: string, from: string, t
       (SELECT COALESCE(sum(b) FILTER (WHERE b > 0), 0) FROM (SELECT sum(amount) AS b FROM karigar_ledger
          WHERE ${throughSeason} AND entry_date <= ${to}::date GROUP BY karigar_id) x)::text AS payable`;
   const value = (key: string) => Number(row![key] ?? 0);
+  const fabric = await fabricByUnit(db, seasonId, from, to);
 
   return {
+    /** Fabric by unit (KG, METER): bought and used in the season, and in store at its end. */
+    fabric,
     fabricBought: value("fabric_bought"),
     fabricUsed: value("fabric_used"),
     fabricLeft: value("fabric_left"),
@@ -433,13 +546,13 @@ const maskedSeason = (season: ReturnType<typeof dto>, shown: MoneyShown) => ({
 
 /** A season's figures: as saved when it ended, or worked out live while it is open. */
 async function figuresOf(season: ReturnType<typeof dto>): Promise<Figures> {
-  return season.figures ?? (await figures(prisma, season.id, season.startDate, season.endDate ?? factoryToday()));
+  return season.figures ?? (await figures(prisma, season.id, season.startDate, lastDayOf(season)));
 }
 
 /** What ending the season today would meet, its cutting pay, and its figures (saved ones once ended). */
 async function closeCheck(id: string, shown: MoneyShown) {
   const season = await get(id);
-  const to = season.endDate ?? factoryToday();
+  const to = lastDayOf(season);
   const open = season.status === "OPEN";
   const [pay, pipeline, waiting] = await Promise.all([
     payCheck(prisma, id),
@@ -449,6 +562,8 @@ async function closeCheck(id: string, shown: MoneyShown) {
 
   return {
     blockers: open ? await closeBlockers(prisma, season.id, season.startDate, to) : [],
+    /** For the end date: it defaults to this, and cannot be before the last day work is posted on. */
+    end: { suggested: to, lastPosting: open ? (await activity(prisma, season.startDate)).last : null },
     /** Work in hand right now (open season only): it carries on into the next season, nothing blocks. */
     inHand:
       pipeline && waiting
@@ -473,7 +588,7 @@ async function closeCheck(id: string, shown: MoneyShown) {
 async function summary(id: string, shown: MoneyShown, allowed: (permission: Permission) => boolean) {
   const season = await get(id);
   const from = season.startDate;
-  const to = season.endDate ?? factoryToday();
+  const to = lastDayOf(season);
   const lots = await prisma.$queryRaw<
     {
       id: string;

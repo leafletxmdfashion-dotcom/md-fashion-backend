@@ -1,6 +1,7 @@
 import { beforeEach, describe, expect, it } from "vitest";
 
 import { prisma } from "../../db/prisma";
+import { formatDay } from "../../lib/calendar";
 import { cutLot, karigar, post, stitchedLot, today } from "../../test/fixtures";
 import { createUser, loggedInClient, resetDatabase, sql, TestClient } from "../../test/helpers";
 
@@ -602,7 +603,7 @@ describe("seasons", () => {
 
     expect(early.status).toBe(400);
     expect(early.body.error.details.endDate[0]).toBe(
-      `Work is posted up to ${today}. End the season on or after that date.`,
+      `Work in Summer 2082 is dated up to ${formatDay(today, "AD")}. End the season on or after that date.`,
     );
 
     // Work in hand carries on (it never blocks): the same counts as the dashboard's pipeline.
@@ -799,7 +800,7 @@ describe("seasons", () => {
     expect((await client.get("/api/v1/seasons/not-a-uuid")).status).toBe(400);
     expect((await client.get("/api/v1/seasons/00000000-0000-4000-8000-000000000000")).status).toBe(404);
     expect((await client.send("patch", `/api/v1/seasons/${id}`, { status: "CLOSED" })).status).toBe(400);
-    expect((await client.send("post", `/api/v1/seasons/${id}/end`, { endDate: "2999-01-01" })).status).toBe(400);
+    expect((await client.send("post", `/api/v1/seasons/${id}/end`, { endDate: "2026-02-30" })).status).toBe(400);
     expect((await client.send("post", `/api/v1/seasons/${id}/end`, { endDate: "31/12/2025" })).status).toBe(400);
     expect((await start(client, { kind: "SUMMER" })).status).toBe(400);
 

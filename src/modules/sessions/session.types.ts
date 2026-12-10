@@ -2,6 +2,9 @@ import type { Permission, RoleRef } from "../permissions/permission.types";
 
 export type UserStatus = "ACTIVE" | "INVITED" | "DISABLED" | "LOCKED";
 
+/** The calendar a user sees and enters dates in; storage is always AD. */
+export type Calendar = "AD" | "BS";
+
 export interface AuthenticatedUser {
   id: string;
   email: string | null;
@@ -13,6 +16,8 @@ export interface AuthenticatedUser {
   mustChangePassword: boolean;
   /** The staff / karigar record linked to this login, if any. */
   karigarId: string | null;
+  /** How this user sees dates (lists, exports, month totals). */
+  calendar: Calendar;
 }
 
 export interface AuthContext {
