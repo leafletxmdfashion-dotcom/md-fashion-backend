@@ -37,7 +37,14 @@ describe("reports", () => {
     expect(overview.body.data).not.toHaveProperty("items");
     expect(overview.body.data).not.toHaveProperty("waiting");
 
-    await createUser({ email: "overview-packer@garment.test", role: "PACKING_STAFF" });
+    const packerId = await createUser({ email: "overview-packer@garment.test", role: "PACKING_STAFF" });
+
+    // Reports for someone with stitching and packing rights only: no cutting figures.
+    await sql(
+      `INSERT INTO user_permission_overrides (user_id, permission, effect)
+       VALUES ($1::uuid, 'reports.view', 'ALLOW'), ($1::uuid, 'production.view', 'DENY')`,
+      [packerId],
+    );
 
     const packer = await loggedInClient("overview-packer@garment.test");
     const limited = (await packer.get(`/api/v1/reports/overview?from=${today}&to=${today}`)).body.data;
