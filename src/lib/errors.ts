@@ -19,6 +19,8 @@ export const ErrorCode = {
   CSRF_INVALID: "CSRF_INVALID",
   NOT_FOUND: "NOT_FOUND",
   CONFLICT: "CONFLICT",
+  /** Nothing can be posted because no season is open: the web app offers to start one. */
+  SEASON_NOT_OPEN: "SEASON_NOT_OPEN",
   LAST_OWNER: "LAST_OWNER",
   RATE_LIMITED: "RATE_LIMITED",
   INTERNAL_ERROR: "INTERNAL_ERROR",
@@ -91,7 +93,9 @@ export const errorHandler: ErrorRequestHandler = (err: unknown, req, res, _next)
     appError = new AppError(409, ErrorCode.CONFLICT, "This already exists. Reload and try again.");
   } else if (seasonLock(err)) {
     // A season trigger refused a date (see migration 20261126000000_seasons): say why, plainly.
-    appError = new AppError(409, ErrorCode.CONFLICT, seasonLock(err)!);
+    // With no season open at all, a code of its own lets the web app offer to start one.
+    const reason = seasonLock(err)!;
+    appError = new AppError(409, reason.startsWith(NO_OPEN_SEASON) ? ErrorCode.SEASON_NOT_OPEN : ErrorCode.CONFLICT, reason);
   } else if (isConcurrencyConflict(err)) {
     // Postgres aborted one of two transactions racing for the same rows; the data is intact.
     req.log.warn({ err }, "concurrent update conflict");
@@ -119,6 +123,9 @@ export const errorHandler: ErrorRequestHandler = (err: unknown, req, res, _next)
   };
   res.status(appError.status).json(body);
 };
+
+/** How season_lock_message (migration 20261129010000_season_posting_identity) starts when none is open. */
+const NO_OPEN_SEASON = "No season is open.";
 
 /** The reason a season trigger gave for refusing a date ("SEASON_LOCKED: … ::"), or null. */
 function seasonLock(err: unknown): string | null {

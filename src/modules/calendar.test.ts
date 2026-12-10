@@ -372,11 +372,15 @@ describe("season end dates", () => {
     expect(ended.status, JSON.stringify(ended.body)).toBe(200);
     expect(ended.body.data.season).toMatchObject({ endDate: addDays(today, 20), days: 31 });
 
-    // Today belongs to the ended season now: nothing can be posted on it, and the reason says so.
+    // Today belongs to the ended season now and no season is open: nothing can be posted, and the
+    // reason says what to do next.
     const locked = await pay(client, ram, today);
 
     expect(locked.status).toBe(409);
-    expect(locked.body.error.message).toMatch(/Summer 2088 is closed/);
+    expect(locked.body.error).toEqual({
+      code: "SEASON_NOT_OPEN",
+      message: "No season is open. Start the next season on the Seasons page first.",
+    });
 
     const summary = (await client.get(`/api/v1/seasons/${season.id}/summary`)).body.data;
 

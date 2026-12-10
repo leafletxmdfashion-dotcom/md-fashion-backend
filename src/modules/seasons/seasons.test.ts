@@ -562,7 +562,23 @@ describe("seasons", () => {
     });
 
     expect(blocked.status).toBe(409);
-    expect(blocked.body.error.message).toBe("No season is open. Start the next season on the Seasons page first.");
+    // A code of its own, so the web app can offer to start the next season.
+    expect(blocked.body.error).toEqual({
+      code: "SEASON_NOT_OPEN",
+      message: "No season is open. Start the next season on the Seasons page first.",
+    });
+
+    // A date inside the season that just ended says the same: there is no current season to use.
+    const inEnded = await client.send("post", "/api/v1/fabrics/inwards", {
+      fabricName: "Jersey",
+      unit: "KG",
+      inwardDate: daysAgo(20),
+      quantity: 10,
+      rate: 100,
+    });
+
+    expect(inEnded.status).toBe(409);
+    expect(inEnded.body.error.code).toBe("SEASON_NOT_OPEN");
 
     // The next can start on the last season's end date, under a name of its own.
     const list = (await client.get("/api/v1/seasons")).body.data;
@@ -704,6 +720,8 @@ describe("seasons", () => {
       const res = await client.send("post", url, body);
 
       expect(res.status, `${what}: ${JSON.stringify(res.body)}`).toBe(409);
+      // A season is open, so this is a refused date, not a missing season.
+      expect(res.body.error.code, what).toBe("CONFLICT");
       expect(res.body.error.message, what).toMatch(
         /^Summer 2082 is closed, so nothing can be dated .+\. Use a date in the current season; corrections go in today\.$/,
       );
