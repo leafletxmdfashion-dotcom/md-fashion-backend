@@ -9,6 +9,7 @@ import { requirePermission } from "../permissions/permission.middleware";
 import {
   adjustSchema,
   dispatchListQuerySchema,
+  deleteSchema,
   dispatchSchema,
   idParamsSchema,
   lotListQuerySchema,
@@ -18,6 +19,8 @@ import {
   type FinishedLotQuery,
   type MovementListQuery,
 } from "./godown.schema";
+import { registerCorrection } from "../corrections/registry";
+import { dispatchCorrection, importCorrection } from "./godown.corrections";
 import { godownService } from "./godown.service";
 
 const idOf = (req: Request) => idParamsSchema.parse(req.params).id;
@@ -111,6 +114,8 @@ export function godownRoutes(): Router {
   const router = Router();
 
   router.use(requireAuth);
+  registerCorrection(dispatchCorrection);
+  registerCorrection(importCorrection);
 
   const view = requirePermission("godown.view");
   const manage = requirePermission("godown.manage");
@@ -297,6 +302,20 @@ export function godownRoutes(): Router {
     const dispatch = await godownService.dispatch(actorOf(req), dispatchSchema.parse(req.body), clientMeta(req));
 
     res.status(201).json({ success: true, data: { dispatch } });
+  }) satisfies RequestHandler);
+
+  // Edit & delete: godown.manage, or the person who entered it with Fix own entries (checked inside).
+  router.patch("/dispatches/:id", (async (req, res) => {
+    const dispatch = await godownService.editDispatch(actorOf(req), idOf(req), dispatchSchema.parse(req.body), clientMeta(req));
+
+    res.json({ success: true, data: { dispatch } });
+  }) satisfies RequestHandler);
+
+  router.delete("/dispatches/:id", (async (req, res) => {
+    const { reason } = deleteSchema.parse(req.body ?? {});
+
+    await godownService.removeDispatch(actorOf(req), idOf(req), reason, clientMeta(req));
+    res.json({ success: true, data: null });
   }) satisfies RequestHandler);
 
   router.post("/dispatches/:id/reverse", manage, (async (req, res) => {

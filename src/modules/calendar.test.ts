@@ -219,27 +219,44 @@ describe("season start dates", () => {
     expect((await pay(client, ram, today)).status).toBe(201);
   });
 
-  it("may start in the past, back to the last season's end and no further", async () => {
+  it("may start on any day, even inside the last season; each season keeps only its own work", async () => {
     const { client } = await owner();
-    const first = (await start(client, addDays(today, -100), "Winter 2082")).body.data.season;
-    const ended = await client.send("post", `/api/v1/seasons/${first.id}/end`, { endDate: addDays(today, -40) });
+    const ram = await karigar(client, "Ram");
+    const winter = (await start(client, addDays(today, -100), "Winter 2082")).body.data.season;
+
+    expect((await pay(client, ram, addDays(today, -50))).status).toBe(201);
+
+    const ended = await client.send("post", `/api/v1/seasons/${winter.id}/end`, { endDate: addDays(today, -40) });
 
     expect(ended.status, JSON.stringify(ended.body)).toBe(200);
+    expect((await client.get("/api/v1/seasons")).body.data.next.lastEnd).toBe(addDays(today, -40));
 
-    const before = await start(client, addDays(today, -41));
+    const closedWith = ended.body.data.season.figures;
 
-    expect(before.status).toBe(400);
-    expect(before.body.error.details.startDate[0]).toMatch(/Winter 2082 ran until/);
+    // Starts before the last season even began: it overlaps all of it.
+    const summer = await start(client, addDays(today, -120));
 
-    const sameDay = await start(client, addDays(today, -40));
+    expect(summer.status, JSON.stringify(summer.body)).toBe(201);
 
-    expect(sameDay.status, JSON.stringify(sameDay.body)).toBe(201);
+    // Work dated inside the overlap belongs to the season that accepted it.
+    expect((await pay(client, ram, addDays(today, -60))).status).toBe(201);
 
-    // Moving it earlier than the last end is refused too.
-    const moved = await edit(client, sameDay.body.data.season.id, { startDate: addDays(today, -41) });
+    const owners = await sql(
+      "SELECT s.name FROM karigar_ledger e JOIN seasons s ON s.id = e.season_id ORDER BY e.entry_date",
+    );
 
-    expect(moved.status).toBe(400);
-    expect(moved.body.error.details.startDate[0]).toMatch(/Winter 2082 ran until/);
+    expect(owners.rows.map((row: { name: string }) => row.name)).toEqual(["Summer 2083", "Winter 2082"]);
+
+    // The ended season's figures stay as they closed.
+    expect((await client.get(`/api/v1/seasons/${winter.id}`)).body.data.season.figures).toEqual(closedWith);
+
+    // Ending the new season looks only at its own work, not the old season's later dates.
+    const id = summer.body.data.season.id as string;
+    const check = (await client.get(`/api/v1/seasons/${id}/close-check`)).body.data;
+
+    expect(check.end.lastPosting).toBe(addDays(today, -60));
+    expect((await edit(client, id, { startDate: addDays(today, -130) })).status).toBe(200);
+    expect((await client.send("post", `/api/v1/seasons/${id}/end`, { endDate: addDays(today, -60) })).status).toBe(200);
   });
 
   it("will not move the start past work already posted in the season", async () => {
@@ -301,9 +318,16 @@ describe("season start dates", () => {
 describe("season end dates", () => {
   const start = (client: TestClient, startDate: string, name = "Summer 2088") =>
     client.send("post", "/api/v1/seasons", { name, startDate, notes: null });
-  const end = (client: TestClient, id: string, body: object = {}) => client.send("post", `/api/v1/seasons/${id}/end`, body);
+  const end = (client: TestClient, id: string, body: object = {}) =>
+    client.send("post", `/api/v1/seasons/${id}/end`, body);
   const pay = (client: TestClient, karigarId: string, entryDate: string) =>
-    client.send("post", "/api/v1/payments/entries", { karigarId, type: "PAYMENT", amount: 5, method: "CASH", entryDate });
+    client.send("post", "/api/v1/payments/entries", {
+      karigarId,
+      type: "PAYMENT",
+      amount: 5,
+      method: "CASH",
+      entryDate,
+    });
 
   it("ends a season that starts in the future on its start day by default, and reopens it", async () => {
     const { client } = await owner();
@@ -345,9 +369,8 @@ describe("season end dates", () => {
     expect(later.status, JSON.stringify(later.body)).toBe(200);
     expect(later.body.data.season).toMatchObject({ endDate: addDays(today, 90), days: 60 });
 
-    // The next season starts on or after that end, even far ahead.
-    expect((await start(client, addDays(today, 89), "Winter 2088")).status).toBe(400);
-    expect((await start(client, addDays(today, 90), "Winter 2088")).status).toBe(201);
+    // The next season may start on any day, even inside that one.
+    expect((await start(client, addDays(today, 89), "Winter 2088")).status).toBe(201);
   });
 
   it("ends a running season ahead of time: its later days are locked and its figures are kept", async () => {

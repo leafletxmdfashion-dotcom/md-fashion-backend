@@ -1,4 +1,5 @@
 import type { Request, RequestHandler } from "express";
+import { z } from "zod";
 
 import { errors } from "../../lib/errors";
 import { can, clientMeta } from "../../lib/request";
@@ -12,6 +13,8 @@ import {
   inwardListQuerySchema,
   movementListQuerySchema,
   reverseInwardSchema,
+  editInwardSchema,
+  deleteInwardSchema,
   updateFabricSchema,
   type FabricListQuery,
   type InwardListQuery,
@@ -71,6 +74,11 @@ export const fabricController = {
     res.json({ success: true, data: { fabric: showCost(req) ? fabric : hideFabricCost(fabric) } });
   }) satisfies RequestHandler,
 
+  overview: (async (req, res) => {
+    const { seasonId } = z.object({ seasonId: z.uuid().optional() }).parse(req.query);
+    res.json({ success: true, data: await fabricService.overview(idOf(req), seasonId) });
+  }) satisfies RequestHandler,
+
   update: (async (req, res) => {
     const input = updateFabricSchema.parse(req.body);
     const fabric = await fabricService.update(actorOf(req), idOf(req), input, clientMeta(req));
@@ -80,14 +88,18 @@ export const fabricController = {
   adjust: (async (req, res) => {
     const input = adjustmentSchema.parse(req.body);
 
-
     await fabricService.adjust(actorOf(req), idOf(req), input, clientMeta(req));
     res.status(201).json({ success: true, data: null });
   }) satisfies RequestHandler,
 
   movements: (async (req, res) => {
     const query = movementQuery(req);
-    const range = { from: query.dateFrom as string | undefined, to: query.dateTo as string | undefined, seasonId: query.seasonId as string | undefined };
+    const range = {
+      from: query.dateFrom as string | undefined,
+      to: query.dateTo as string | undefined,
+      seasonId: query.seasonId as string | undefined,
+      deleted: query.deleted,
+    };
     const [page, summary] = await Promise.all([
       fabricService.listMovements(query),
       query.fabricId ? fabricService.ledgerSummary(query.fabricId, range) : null,
@@ -174,9 +186,25 @@ export const fabricController = {
     res.json({ success: true, data: { inward, recostedBatches } });
   }) satisfies RequestHandler,
 
+  inward: (async (req, res) => {
+    const inward = await inwardService.get(idOf(req));
+    res.json({ success: true, data: { inward: showCost(req) ? inward : hideInwardCost(inward) } });
+  }) satisfies RequestHandler,
+
+  editInward: (async (req, res) => {
+    const input = editInwardSchema.parse(req.body);
+    const inward = await inwardService.edit(actorOf(req), idOf(req), input, clientMeta(req));
+    res.json({ success: true, data: { inward: showCost(req) ? inward : hideInwardCost(inward) } });
+  }) satisfies RequestHandler,
+
+  deleteInward: (async (req, res) => {
+    const { reason } = deleteInwardSchema.parse(req.body ?? {});
+    await inwardService.remove(actorOf(req), idOf(req), reason, clientMeta(req));
+    res.json({ success: true, data: null });
+  }) satisfies RequestHandler,
+
   reverseInward: (async (req, res) => {
     const { reason } = reverseInwardSchema.parse(req.body);
-
 
     const inward = await inwardService.reverse(actorOf(req), idOf(req), reason, clientMeta(req));
     res.json({ success: true, data: { inward: showCost(req) ? inward : hideInwardCost(inward) } });

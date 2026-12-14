@@ -210,7 +210,10 @@ describe("fabric list", () => {
     await postInward(owner, low, 20, 100);
     const ok = await createFabric({ name: "Poplin", unit: "METER" });
     await postInward(owner, ok, 300, 10);
-    await createFabric({ name: "Corduroy" });
+    // Out of stock: bought, then all of it used (a fabric with no purchase at all is not listed).
+    const out = await createFabric({ name: "Corduroy" });
+    await postInward(owner, out, 5, 10);
+    await owner.send("post", `/api/v1/fabrics/${out.id}/adjustments`, { direction: "OUT", quantity: 5, reason: "Used up" });
 
     const all = (await owner.get("/api/v1/fabrics")).body.data;
     expect(all.total).toBe(3);
@@ -448,7 +451,9 @@ describe("purchases and stock ledger", () => {
 
     expect(await fabricOf(owner, fabric.id)).toMatchObject({ balance: 0, avgRate: null });
 
-    const totals = (await owner.get("/api/v1/fabrics/inwards")).body.data;
+    // A cancelled purchase lists only with "Show deleted", and never counts in the totals.
+    expect((await owner.get("/api/v1/fabrics/inwards")).body.data).toMatchObject({ total: 0, totalAmount: 0 });
+    const totals = (await owner.get("/api/v1/fabrics/inwards?deleted=1")).body.data;
     expect(totals).toMatchObject({ total: 1, totalAmount: 0 });
 
     // A reduction racing a reversal for the last stock: one wins, the other gets a clear 4xx, never a 500.

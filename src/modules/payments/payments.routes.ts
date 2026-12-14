@@ -4,7 +4,9 @@ import { allRows, sendCsv, type CsvColumn } from "../../lib/csv-export";
 import { CATEGORY_LABEL, karigarCode, label } from "../../lib/labels";
 import { actorOf, calendarOf, clientMeta } from "../../lib/request";
 import { requireAuth } from "../auth/auth.middleware";
+import { registerCorrection } from "../corrections/registry";
 import { requirePermission } from "../permissions/permission.middleware";
+import { ledgerEntryCorrection } from "./entry.corrections";
 import {
   entrySchema,
   idParamsSchema,
@@ -13,6 +15,7 @@ import {
   ledgerQuerySchema,
   peopleQuerySchema,
   reverseSchema,
+  deleteEntrySchema,
   type LedgerQuery,
   type PeopleQuery,
   personQuerySchema,
@@ -56,6 +59,7 @@ export function paymentsRoutes(): Router {
   const router = Router();
 
   router.use(requireAuth);
+  registerCorrection(ledgerEntryCorrection);
 
   const view = requirePermission("payments.view");
   const manage = requirePermission("payments.manage");
@@ -159,6 +163,20 @@ export function paymentsRoutes(): Router {
     const entry = await paymentsService.record(actorOf(req), entrySchema.parse(req.body), clientMeta(req));
 
     res.status(201).json({ success: true, data: { entry } });
+  }) satisfies RequestHandler);
+
+  // Money: payments.manage only ("Fix own entries" never reaches payments or advances).
+  router.patch("/entries/:id", manage, (async (req, res) => {
+    const entry = await paymentsService.edit(actorOf(req), idOf(req), entrySchema.parse(req.body), clientMeta(req));
+
+    res.json({ success: true, data: { entry } });
+  }) satisfies RequestHandler);
+
+  router.delete("/entries/:id", manage, (async (req, res) => {
+    const { reason } = deleteEntrySchema.parse(req.body ?? {});
+
+    await paymentsService.remove(actorOf(req), idOf(req), reason, clientMeta(req));
+    res.json({ success: true, data: null });
   }) satisfies RequestHandler);
 
   router.post("/entries/:id/reverse", manage, (async (req, res) => {

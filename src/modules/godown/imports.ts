@@ -14,6 +14,9 @@ import { articleRef } from "../cutting/cutting.schema";
 import { requirePermission } from "../permissions/permission.middleware";
 import type { AuthContext, ClientMeta } from "../sessions/session.types";
 import { paisaText, toPaisa } from "../stitching/stitching.split";
+import { canCorrect } from "../../lib/can-correct";
+import { dispatchBlockers, notReplaced, shortfalls } from "./godown-blockers";
+import { deleteSchema } from "./godown.schema";
 import { importNumber, itemSizeLabels, lockStock } from "./godown.service";
 
 // Vendor imports: finished items bought from other vendors, put straight into the godown. One
@@ -96,6 +99,11 @@ export const importListSchema = z.object({
   search: z.string().trim().max(100).optional(),
   seasonId: z.uuid().optional(),
   status: z.enum(STATUSES).optional(),
+  /** "1": deleted bills too (never the older versions of an edited one). */
+  deleted: z
+    .enum(["1"])
+    .optional()
+    .transform((value) => value === "1"),
   page: z.coerce.number().int().min(1).max(100_000).default(1),
   pageSize: z.coerce.number().int().min(1).max(100).default(25),
 });
@@ -121,6 +129,10 @@ interface ImportRow {
   items: number;
   item_names: string | null;
   created_by: string;
+  created_by_id: string;
+  revision: number;
+  replaces_id: string | null;
+  replaced_by_id: string | null;
   created_at: Date;
   reversed_at: Date | null;
   reversed_by: string | null;
@@ -133,7 +145,8 @@ const importSelect = (seasonId?: string) => Prisma.sql`
          (SELECT count(DISTINCT article_id)::int FROM vendor_import_lines WHERE import_id = v.id) AS items,
          (SELECT string_agg(DISTINCT a.name, ', ') FROM vendor_import_lines il JOIN articles a ON a.id = il.article_id
            WHERE il.import_id = v.id) AS item_names,
-         cu.name AS created_by, v.created_at,
+         cu.name AS created_by, v.created_by AS created_by_id, v.revision, v.replaces_id,
+         (SELECT n.id FROM vendor_imports n WHERE n.replaces_id = v.id) AS replaced_by_id, v.created_at,
          CASE WHEN ${activeAtSeason("v.reversed_at", seasonId)} THEN NULL ELSE v.reversed_at END AS reversed_at,
          ru.name AS reversed_by, v.reversal_reason
   FROM vendor_imports v
@@ -150,6 +163,10 @@ function dto(row: ImportRow, showMoney: boolean) {
     billNo: row.bill_no,
     notes: row.notes,
     status: row.status as (typeof STATUSES)[number],
+    revision: row.revision,
+    replacesId: row.replaces_id,
+    replacedById: row.replaced_by_id,
+    createdById: row.created_by_id,
     pieces: row.pieces,
     items: row.items,
     itemNames: row.item_names ?? "",
@@ -172,6 +189,8 @@ async function list(query: z.infer<typeof importListSchema>, showMoney: boolean)
   const clauses: Prisma.Sql[] = [Prisma.sql`true`];
 
   if (query.seasonId) clauses.push(Prisma.sql`v.season_id = ${query.seasonId}::uuid`);
+
+  clauses.push(query.deleted || query.status ? notReplaced("v", "vendor_imports") : activeAtSeason("v.reversed_at", query.seasonId));
 
   if (query.status) clauses.push(query.status === "POSTED"
     ? activeAtSeason("v.reversed_at", query.seasonId)
@@ -245,8 +264,16 @@ async function vendors() {
 
 // ── Writes ─────────────────────────────────────────────────────────────────
 
-async function create(actor: AuthContext, input: ImportInput, meta: ClientMeta) {
-  const id = await transaction(async (tx) => {
+/** The revision an edit posts: same number, next revision, pointing at the one it replaces. */
+interface Replacing {
+  number: number;
+  revision: number;
+  replacesId: string;
+}
+
+/** Posts a bill: items resolved, sizes matched, stock locked, lines and IMPORT_IN movements written. */
+async function postImport(tx: Tx, actor: AuthContext, input: ImportInput, meta: ClientMeta, replacing?: Replacing) {
+  {
     // Items first (found by name or added), so two lines naming one item resolve to it once.
     const articles: { id: string; name: string }[] = [];
 
@@ -290,6 +317,7 @@ async function create(actor: AuthContext, input: ImportInput, meta: ClientMeta) 
     const date = new Date(input.importDate);
     const created = await tx.vendorImport.create({
       data: {
+        ...(replacing ?? {}),
         importDate: date,
         vendor: input.vendor,
         billNo: input.billNo,
@@ -324,6 +352,8 @@ async function create(actor: AuthContext, input: ImportInput, meta: ClientMeta) 
         createdById: actor.user.id,
       })),
     });
+    if (replacing) return { id: created.id, pieces, amount: paisaText(total) };
+
     await recordAudit(tx, {
       type: "IMPORT_POSTED",
       ...audit(actor, meta),
@@ -341,10 +371,206 @@ async function create(actor: AuthContext, input: ImportInput, meta: ClientMeta) 
       },
     });
 
-    return created.id;
-  });
+    return { id: created.id, pieces, amount: paisaText(total) };
+  }
+}
+
+async function create(actor: AuthContext, input: ImportInput, meta: ClientMeta) {
+  const { id } = await transaction((tx) => postImport(tx, actor, input, meta));
 
   return get(id, actor.user.permissions.has("costing.view"));
+}
+
+/** A live import, as Edit and Delete work on it. */
+export interface ImportDoc {
+  id: string;
+  number: number;
+  revision: number;
+  date: string;
+  vendor: string;
+  billNo: string | null;
+  notes: string | null;
+  pieces: number;
+  amount: string;
+  createdById: string;
+  createdAt: Date;
+  lines: { articleId: string; name: string; sizeLabel: string; quantity: number; rate: string }[];
+}
+
+export async function loadImport(tx: Tx, id: string, lock: boolean): Promise<ImportDoc | null> {
+  const [row] = lock
+    ? await tx.$queryRaw<{ status: string }[]>`SELECT status FROM vendor_imports WHERE id = ${id}::uuid FOR UPDATE`
+    : await tx.$queryRaw<{ status: string }[]>`SELECT status FROM vendor_imports WHERE id = ${id}::uuid`;
+
+  if (!row || row.status !== "POSTED") return null;
+
+  const found = await tx.vendorImport.findUniqueOrThrow({
+    where: { id },
+    include: { lines: { orderBy: { position: "asc" }, include: { article: { select: { name: true } } } } },
+  });
+
+  return {
+    id,
+    number: found.number,
+    revision: found.revision,
+    date: found.importDate.toISOString().slice(0, 10),
+    vendor: found.vendor,
+    billNo: found.billNo,
+    notes: found.notes,
+    pieces: found.pieces,
+    amount: money(found.amount),
+    createdById: found.createdById,
+    createdAt: found.createdAt,
+    lines: found.lines.map((line) => ({
+      articleId: line.articleId,
+      name: line.article.name,
+      sizeLabel: line.sizeLabel,
+      quantity: line.quantity,
+      rate: money(line.rate),
+    })),
+  };
+}
+
+/** The dispatches that stop removing these pieces (stock rows locked here), or none. */
+export async function importBlockers(
+  tx: Tx,
+  removed: { articleId: string; sizeLabel: string; quantity: number }[],
+  added: { articleId: string; sizeLabel: string; quantity: number }[] = [],
+) {
+  const balances = await lockStock(tx, [...removed, ...added]);
+  return dispatchBlockers(tx, shortfalls(balances, removed, added));
+}
+
+/** Takes an import's pieces back out, dated on the bill, and marks it deleted. */
+async function cancelImport(tx: Tx, actor: AuthContext, doc: ImportDoc, reason: string | null) {
+  await tx.godownMovement.createMany({
+    data: doc.lines.map((line) => ({
+      articleId: line.articleId,
+      sizeLabel: line.sizeLabel,
+      movementDate: new Date(doc.date),
+      type: "IMPORT_REVERSAL",
+      qtyOut: line.quantity,
+      importId: doc.id,
+      reason,
+      createdById: actor.user.id,
+    })),
+  });
+  await tx.vendorImport.update({
+    where: { id: doc.id },
+    data: { status: "REVERSED", reversedAt: new Date(), reversedById: actor.user.id, reversalReason: reason },
+  });
+}
+
+const blockedMessage = (code: string) =>
+  `Some of ${code}'s pieces have been dispatched. Change or delete these dispatches first.`;
+
+export async function removeImport(
+  tx: Tx,
+  actor: AuthContext,
+  doc: ImportDoc,
+  reason: string | null,
+  ctx: { chainId: string | null; meta: ClientMeta },
+) {
+  const blockers = await importBlockers(tx, doc.lines);
+  if (blockers.length > 0) throw errors.blocked(blockedMessage(importNumber(doc.number)), blockers);
+
+  await cancelImport(tx, actor, doc, reason);
+  await recordAudit(tx, {
+    type: "IMPORT_DELETED",
+    ...audit(actor, ctx.meta),
+    metadata: { importId: doc.id, number: importNumber(doc.number), pieces: doc.pieces, amount: doc.amount, reason, chainId: ctx.chainId },
+  });
+}
+
+async function correctableImport(tx: Tx, actor: AuthContext, id: string): Promise<ImportDoc> {
+  const doc = await loadImport(tx, id, true);
+
+  if (!doc) {
+    const exists = await tx.vendorImport.findUnique({ where: { id }, select: { id: true } });
+    if (!exists) throw errors.notFound("Import");
+    throw errors.conflict("This import was changed or deleted since you opened it. Reload to see the current one.");
+  }
+  if (!canCorrect(actor, "godown.import", doc)) throw errors.forbidden();
+
+  return doc;
+}
+
+async function removeOne(actor: AuthContext, id: string, reason: string | null, meta: ClientMeta) {
+  await transaction(async (tx) => {
+    const doc = await correctableImport(tx, actor, id);
+    await removeImport(tx, actor, doc, reason, { chainId: null, meta });
+  });
+}
+
+/**
+ * Fixes a bill. Vendor, bill no. and notes alone change in place; a new date or new lines replace it
+ * (same number, next revision): its pieces come out on its own date and the corrected ones go in.
+ * Lines carry rates, so changing them needs See prices & costs.
+ */
+async function edit(actor: AuthContext, id: string, input: ImportInput, meta: ClientMeta) {
+  const showMoney = actor.user.permissions.has("costing.view");
+  const newId = await transaction(async (tx) => {
+    const old = await correctableImport(tx, actor, id);
+    const before = { date: old.date, vendor: old.vendor, billNo: old.billNo, notes: old.notes, pieces: old.pieces, amount: old.amount };
+    const sameLines =
+      old.date === input.importDate &&
+      old.lines.length === input.lines.length &&
+      old.lines.every((line, index) => {
+        const next = input.lines[index]!;
+        return (
+          "id" in next.article &&
+          next.article.id === line.articleId &&
+          next.sizeLabel.toLowerCase() === line.sizeLabel.toLowerCase() &&
+          next.quantity === line.quantity &&
+          money(String(next.rate)) === line.rate
+        );
+      });
+
+    if (sameLines) {
+      await tx.vendorImport.update({ where: { id }, data: { vendor: input.vendor, billNo: input.billNo, notes: input.notes } });
+      await recordAudit(tx, {
+        type: "IMPORT_EDITED",
+        ...audit(actor, meta),
+        metadata: { importId: id, before, after: { vendor: input.vendor, billNo: input.billNo, notes: input.notes } },
+      });
+      return id;
+    }
+
+    if (!showMoney) throw errors.forbidden();
+
+    // Pieces the corrected bill keeps in (existing items only: a new item has nothing dispatched).
+    const kept = input.lines.flatMap((line) =>
+      "id" in line.article ? [{ articleId: line.article.id, sizeLabel: line.sizeLabel, quantity: line.quantity }] : [],
+    );
+    const keptSizes = await itemSizeLabels(tx, kept);
+    const blockers = await importBlockers(
+      tx,
+      old.lines,
+      kept.map((line, index) => ({ ...line, sizeLabel: keptSizes[index]! })),
+    );
+    if (blockers.length > 0) throw errors.blocked(blockedMessage(importNumber(old.number)), blockers);
+
+    // New pieces in before the old ones come out: stock never dips below zero on the way.
+    const next = await postImport(tx, actor, input, meta, {
+      number: old.number,
+      revision: old.revision + 1,
+      replacesId: old.id,
+    });
+    await cancelImport(tx, actor, old, null);
+    await recordAudit(tx, {
+      type: "IMPORT_EDITED",
+      ...audit(actor, meta),
+      metadata: {
+        importId: next.id,
+        replacesId: old.id,
+        before,
+        after: { date: input.importDate, vendor: input.vendor, billNo: input.billNo, notes: input.notes, pieces: next.pieces, amount: next.amount },
+      },
+    });
+    return next.id;
+  });
+
+  return get(newId, showMoney);
 }
 
 async function reverse(actor: AuthContext, id: string, reason: string, meta: ClientMeta) {
@@ -403,7 +629,7 @@ async function reverse(actor: AuthContext, id: string, reason: string, meta: Cli
   return get(id, actor.user.permissions.has("costing.view"));
 }
 
-export const importService = { list, get, vendors, create, reverse };
+export const importService = { list, get, vendors, create, edit, remove: removeOne, reverse };
 
 // ── Routes (mounted at /godown/imports) ────────────────────────────────────
 
@@ -435,6 +661,18 @@ export function importRoutes(): Router {
     const created = await create(actorOf(req), importSchema.parse(req.body), clientMeta(req));
 
     res.status(201).json({ success: true, data: { import: created } });
+  }) satisfies RequestHandler);
+
+  // Edit & delete: godown.import, or the person who entered it with Fix own entries (checked inside).
+  router.patch("/:id", (async (req, res) => {
+    res.json({ success: true, data: { import: await edit(actorOf(req), idOf(req), importSchema.parse(req.body), clientMeta(req)) } });
+  }) satisfies RequestHandler);
+
+  router.delete("/:id", (async (req, res) => {
+    const { reason } = deleteSchema.parse(req.body ?? {});
+
+    await removeOne(actorOf(req), idOf(req), reason, clientMeta(req));
+    res.json({ success: true, data: null });
   }) satisfies RequestHandler);
 
   router.post("/:id/reverse", manage, (async (req, res) => {

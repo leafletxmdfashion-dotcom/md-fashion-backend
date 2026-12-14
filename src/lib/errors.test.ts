@@ -2,7 +2,7 @@ import type { NextFunction, Request, Response } from "express";
 import { describe, expect, it, vi } from "vitest";
 
 import { Prisma } from "../db/prisma";
-import { errorHandler } from "./errors";
+import { errorHandler, errors } from "./errors";
 
 function handle(err: unknown) {
   const res = { status: vi.fn().mockReturnThis(), json: vi.fn() };
@@ -28,5 +28,19 @@ describe("errorHandler", () => {
       expect(body.error).toMatchObject({ code: "CONFLICT", message: expect.stringMatching(/same time/) });
     }
     expect(handle(new Error("boom")).status).toBe(500);
+  });
+});
+
+describe("blocked", () => {
+  it("sends blockers with a 409 BLOCKED error", () => {
+    const blocker = { kind: "cuttingBatch", id: "1", label: "CUT-1 · L-1", href: "/cutting/1" };
+    const { status, body } = handle(errors.blocked("Cutting used this fabric.", [blocker]));
+
+    expect(status).toBe(409);
+    expect(body.error).toEqual({ code: "BLOCKED", message: "Cutting used this fabric.", blockers: [blocker] });
+  });
+
+  it("leaves blockers out of other errors", () => {
+    expect(handle(errors.conflict("x")).body.error).not.toHaveProperty("blockers");
   });
 });

@@ -46,8 +46,9 @@ const notes = z
   .transform((value) => value || null);
 
 /**
- * When a season starts: any real date, past or future. Only the last season's end limits it (see
- * start); work dated before a future start is refused until that day comes.
+ * When a season starts: any real date, past or future, even inside an ended season (postings keep
+ * the season that accepted them, so overlapping days never count twice). Work dated before a
+ * future start is refused until that day comes.
  */
 const seasonStart = z.iso.date("Enter a valid date.");
 
@@ -129,11 +130,11 @@ const lastDayOf = (season: { startDate: string; endDate: string | null }) => {
   return season.endDate ?? (season.startDate > today ? season.startDate : today);
 };
 
-/** First and last dates anything was posted on (from a date, when given). */
-async function activity(db: Tx | typeof prisma, from?: string) {
+/** First and last dates anything was posted on (in one season, when given). */
+async function activity(db: Tx | typeof prisma, seasonId?: string) {
   const [row] = await db.$queryRaw<{ first: Date | null; last: Date | null }[]>`
     SELECT min(day) AS first, max(day) AS last FROM season_activity_dates
-    ${from ? Prisma.sql`WHERE day >= ${from}::date` : Prisma.empty}`;
+    ${seasonId ? Prisma.sql`WHERE season_id = ${seasonId}::uuid` : Prisma.empty}`;
 
   return { first: day(row?.first ?? null), last: day(row?.last ?? null) };
 }
@@ -146,7 +147,7 @@ async function list() {
   ]);
   const seasons = (await Promise.all(rows.map(withFabricUnits))).map(dto);
   const last = seasons.find((season) => season.status === "CLOSED");
-  // Adjacent seasons can share a date; postings retain the season that accepted them.
+  // Seasons may overlap; postings retain the season that accepted them.
   const suggested = last ? last.endDate! : (posted.first ?? today);
 
   return {
@@ -154,8 +155,8 @@ async function list() {
     current: seasons.find((season) => season.status === "OPEN") ?? null,
     /** For the Start season form. */
     next: {
-      /** The last season's end date; null before the first season (any date). */
-      earliestStart: last ? last.endDate! : null,
+      /** The last season's end date, to say when a start overlaps it; null before the first season. */
+      lastEnd: last ? last.endDate! : null,
       suggestedStart: suggested < today ? suggested : today,
       /** The first date anything was posted on: the first season should start on or before it. */
       firstPosting: posted.first,
@@ -196,15 +197,7 @@ async function start(actor: AuthContext, input: z.infer<typeof startSchema>, met
 
     await assertNameFree(tx, input.name);
 
-    const last = await lastClosed(tx);
-
-    if (last && input.startDate < day(last.endDate)!) {
-      throw fieldError(
-        "startDate",
-        `${last.name} ran until ${formatDay(day(last.endDate)!, "AD")}. Start the next season on or after that date.`,
-      );
-    }
-
+    const first = (await tx.season.count()) === 0;
     const created = await tx.season.create({
       data: {
         name: input.name,
@@ -215,7 +208,7 @@ async function start(actor: AuthContext, input: z.infer<typeof startSchema>, met
       select: { id: true },
     });
 
-    if (!last) await tx.$executeRaw`SELECT assign_first_season_postings(${created.id}::uuid)`;
+    if (first) await tx.$executeRaw`SELECT assign_first_season_postings(${created.id}::uuid)`;
 
     await recordAudit(tx, {
       type: "SEASON_STARTED",
@@ -229,18 +222,10 @@ async function start(actor: AuthContext, input: z.infer<typeof startSchema>, met
   return get(id);
 }
 
-/** The season that ended last: the next one cannot start before its end. */
-const lastClosed = (tx: Tx) =>
-  tx.season.findFirst({
-    where: { status: "CLOSED" },
-    orderBy: [{ endDate: "desc" }, { number: "desc" }],
-    select: { name: true, endDate: true },
-  });
-
 /**
- * Renames the open season, changes its notes, or corrects when it started. A new start may not
- * come before the last season's end, nor after work already posted in this season (that work
- * would fall outside it). Moving the first season earlier claims the records it now covers.
+ * Renames the open season, changes its notes, or corrects when it started. A new start may be any
+ * day up to the first work posted in this season (later, that work would fall outside it). Moving
+ * the first season earlier claims the records it now covers.
  */
 async function update(actor: AuthContext, id: string, input: z.infer<typeof updateSchema>, meta: ClientMeta) {
   await transaction(async (tx) => {
@@ -256,14 +241,6 @@ async function update(actor: AuthContext, id: string, input: z.infer<typeof upda
 
     const oldStart = day(season.startDate)!;
     const newStart = input.startDate !== undefined && input.startDate !== oldStart ? input.startDate : null;
-    const last = newStart ? await lastClosed(tx) : null;
-
-    if (newStart && last && newStart < day(last.endDate)!) {
-      throw fieldError(
-        "startDate",
-        `${last.name} ran until ${formatDay(day(last.endDate)!, "AD")}. Start this season on or after that date.`,
-      );
-    }
 
     if (newStart && newStart > oldStart) {
       const [posted] = await tx.$queryRaw<{ first: Date | null }[]>`
@@ -287,7 +264,7 @@ async function update(actor: AuthContext, id: string, input: z.infer<typeof upda
     });
 
     // The first season, moved earlier, takes in the earlier records it now covers.
-    if (newStart && newStart < oldStart && !last && (await tx.season.count()) === 1) {
+    if (newStart && newStart < oldStart && (await tx.season.count()) === 1) {
       await tx.$executeRaw`SELECT assign_first_season_postings(${id}::uuid)`;
     }
     await recordAudit(tx, {
@@ -326,8 +303,8 @@ async function end(actor: AuthContext, id: string, input: z.infer<typeof endSche
       );
     }
 
-    // Everything posted in the season must stay inside it.
-    const { last } = await activity(tx, startDate);
+    // Everything posted in the season must stay inside it (an overlapping season's work is its own).
+    const { last } = await activity(tx, id);
 
     if (last && last > endDate) {
       throw fieldError(
@@ -563,7 +540,7 @@ async function closeCheck(id: string, shown: MoneyShown) {
   return {
     blockers: open ? await closeBlockers(prisma, season.id, season.startDate, to) : [],
     /** For the end date: it defaults to this, and cannot be before the last day work is posted on. */
-    end: { suggested: to, lastPosting: open ? (await activity(prisma, season.startDate)).last : null },
+    end: { suggested: to, lastPosting: open ? (await activity(prisma, season.id)).last : null },
     /** Work in hand right now (open season only): it carries on into the next season, nothing blocks. */
     inHand:
       pipeline && waiting

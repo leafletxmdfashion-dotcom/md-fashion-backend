@@ -7,6 +7,8 @@ import { csrfProtection } from "../modules/auth/csrf";
 import { alertRoutes } from "../modules/alerts/alerts";
 import { articleRoutes } from "../modules/articles/article.routes";
 import { auditRoutes } from "../modules/audit/audit.routes";
+import { historyRoutes } from "../modules/audit/history";
+import { correctionRoutes } from "../modules/corrections/corrections";
 import { cuttingRoutes, lotRoutes } from "../modules/cutting/cutting.routes";
 import { dashboardRoutes } from "../modules/dashboard/dashboard";
 import { fabricRoutes } from "../modules/fabrics/fabric.routes";
@@ -46,6 +48,8 @@ export function apiRouter(limiters: RateLimiters): Router {
   router.use("/roles", roleRoutes());
   router.use("/access", accessRoutes());
   router.use("/audit-events", auditRoutes());
+  router.use("/history", historyRoutes());
+  router.use("/corrections", correctionRoutes());
   router.use("/dashboard", dashboardRoutes());
   router.use("/alerts", alertRoutes());
   router.use("/fabrics", fabricRoutes());

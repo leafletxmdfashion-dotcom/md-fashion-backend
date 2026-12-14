@@ -108,6 +108,42 @@ export const updateFabricSchema = z.strictObject({
 
 export const reverseInwardSchema = z.strictObject({ reason });
 
+/**
+ * Editing a purchase. Supplier, invoice and notes change in place; a new date, quantity or rate
+ * posts a corrected revision. Rate: a number, null = bill not received yet, left out = unchanged
+ * (people who cannot see prices leave it out).
+ */
+export const editInwardSchema = z
+  .strictObject({
+    /** Left out = same fabric. Another name moves the purchase there (or renames a typo fabric). */
+    fabricName: fabricName.optional(),
+    inwardDate: businessDate,
+    quantity,
+    rate: rate.nullable().optional(),
+    supplier: optionalText(100),
+    invoiceRef: optionalText(50),
+    notes: optionalText(500),
+  })
+  .superRefine((input, ctx) => {
+    if (input.rate != null && input.quantity * input.rate > MAX_AMOUNT) {
+      ctx.addIssue({ code: "custom", path: ["rate"], message: "Amount (quantity × rate) is too large." });
+    }
+  });
+
+export type EditInwardInput = z.infer<typeof editInwardSchema>;
+/** An edit with the rate settled (kept when left out). */
+export type EditInwardValues = Omit<EditInwardInput, "rate"> & { rate: number | null };
+
+/** Delete: the reason is optional. */
+export const deleteInwardSchema = z.strictObject({
+  reason: z
+    .string()
+    .trim()
+    .max(500, "Keep this under 500 characters.")
+    .nullish()
+    .transform((value) => value || null),
+});
+
 export const adjustmentSchema = z.strictObject({
   direction: z.enum(["IN", "OUT"], { error: "Choose increase or reduce." }),
   quantity,
@@ -138,6 +174,11 @@ export const inwardListQuerySchema = z.object({
   fabricId: z.uuid().optional(),
   /** PENDING = fabric received, bill not added yet. */
   billStatus: z.enum(["PENDING", "BILLED"]).optional(),
+  /** "1": also list deleted purchases. */
+  deleted: z
+    .enum(["1"])
+    .optional()
+    .transform((value) => value === "1"),
   ...columnQueryFields(INWARD_COLUMNS),
   ...page,
 });
@@ -145,6 +186,13 @@ export const inwardListQuerySchema = z.object({
 export const movementListQuerySchema = z.object({
   ...search,
   fabricId: z.uuid().optional(),
+  /** One purchase: the stock entries of all its versions (edits and delete included). */
+  purchaseId: z.uuid().optional(),
+  /** "1": also list deleted or replaced purchases and the entries that cancelled them. */
+  deleted: z
+    .enum(["1"])
+    .optional()
+    .transform((value) => value === "1"),
   ...columnQueryFields(MOVEMENT_COLUMNS),
   ...page,
 });

@@ -29,6 +29,8 @@ export type AuditEventType =
   | "FABRIC_UPDATED"
   | "FABRIC_INWARD_POSTED"
   | "FABRIC_INWARD_REVERSED"
+  | "FABRIC_INWARD_EDITED"
+  | "FABRIC_INWARD_DELETED"
   | "FABRIC_BILL_ADDED"
   | "FABRIC_STOCK_ADJUSTED"
   | "KARIGAR_CREATED"
@@ -54,6 +56,8 @@ export type AuditEventType =
   | "WASTAGE_ENTRY_REVERSED"
   | "IMPORT_POSTED"
   | "IMPORT_REVERSED"
+  | "IMPORT_EDITED"
+  | "IMPORT_DELETED"
   | "STITCHING_RECEIVED"
   | "STITCHING_RECEIPT_REVERSED"
   | "REWORK_UPDATED"
@@ -62,6 +66,8 @@ export type AuditEventType =
   | "PACKING_REVERSED"
   | "DISPATCH_POSTED"
   | "DISPATCH_REVERSED"
+  | "DISPATCH_EDITED"
+  | "DISPATCH_DELETED"
   | "GODOWN_ADJUSTED"
   | "ARTICLE_DELETED"
   | "ARTICLES_MERGED"
@@ -84,7 +90,12 @@ export type AuditEventType =
   | "STITCHING_RATE_SET"
   | "PACKING_RATE_SET"
   | "LEDGER_ENTRY_REVERSED"
+  | "LEDGER_ENTRY_EDITED"
+  | "LEDGER_ENTRY_DELETED"
+  | "CHAIN_UNDONE"
   | "KARIGAR_LOGIN_LINKED";
+
+export type AuditValue = string | number | boolean | null | AuditValue[] | { [key: string]: AuditValue };
 
 export interface AuditEvent {
   type: AuditEventType;
@@ -93,7 +104,8 @@ export interface AuditEvent {
   sessionId?: string | null;
   meta?: ClientMeta;
   // Identifiers and reasons only. Never passwords, hashes, tokens or CSRF values.
-  metadata?: Record<string, string | number | boolean | null | string[]>;
+  // Nested values allowed for edits ({ before, after }) and chains ({ items: [...] }).
+  metadata?: Record<string, AuditValue>;
 }
 
 // Accepts a transaction client so the audit row commits or rolls back with the change it records.

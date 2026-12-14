@@ -116,6 +116,8 @@ describe("price & cost access", () => {
     const admin = await loggedInClient("admin@garment.test");
     const ids: Record<string, string> = {
       "/fabrics/:id": fabricId,
+      "/fabrics/:id/overview": fabricId,
+      "/fabrics/inwards/:id": (await sql("SELECT id FROM fabric_inwards LIMIT 1")).rows[0].id as string,
       "/karigars/:id": ram,
       "/production-lots/:id": lotId,
       "/cutting-batches/:id": batchId,

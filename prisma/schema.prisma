@@ -255,10 +255,15 @@ model FabricStock {
   @@map("fabric_stock")
 }
 
-/// A posted purchase. Never edited or deleted; corrections reverse it.
+/// A purchase. Edited by replacement (same number, next revision, replaces_id = the old row, which is
+/// cancelled with reversed_at); deleted by cancelling. Ledger rows stay append-only.
 model FabricInward {
   id             String           @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
-  number         Int              @unique @default(autoincrement())
+  number         Int              @default(autoincrement())
+  revision       Int              @default(0)
+  replacesId     String?          @unique @map("replaces_id") @db.Uuid
+  replaces       FabricInward?    @relation("InwardRevisions", fields: [replacesId], references: [id], onDelete: NoAction, onUpdate: NoAction)
+  replacedBy     FabricInward?    @relation("InwardRevisions")
   fabricId       String           @map("fabric_id") @db.Uuid
   inwardDate     DateTime         @map("inward_date") @db.Date
   quantity       Decimal          @db.Decimal(12, 3)
@@ -294,6 +299,7 @@ model FabricInward {
   season Season? @relation(fields: [seasonId], references: [id], onDelete: NoAction, onUpdate: NoAction)
 
   @@index([seasonId], map: "fabric_inwards_season_idx")
+  @@unique([number, revision], map: "fabric_inwards_number_revision_key")
   @@map("fabric_inwards")
 }
 
@@ -1010,7 +1016,11 @@ model PackingLine {
 /// Finished goods sent out of the godown; its lines are godown movements. POSTED | REVERSED (CHECK constraint).
 model Dispatch {
   id             String           @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
-  number         Int              @unique @default(autoincrement())
+  number         Int              @default(autoincrement())
+  revision       Int              @default(0)
+  replacesId     String?          @unique @map("replaces_id") @db.Uuid
+  replaces       Dispatch?        @relation("DispatchRevisions", fields: [replacesId], references: [id], onDelete: NoAction, onUpdate: NoAction)
+  replacedBy     Dispatch?        @relation("DispatchRevisions")
   dispatchDate   DateTime         @map("dispatch_date") @db.Date
   party          String
   challan        String?
@@ -1031,6 +1041,7 @@ model Dispatch {
   season Season? @relation(fields: [seasonId], references: [id], onDelete: NoAction, onUpdate: NoAction)
 
   @@index([seasonId], map: "dispatches_season_idx")
+  @@unique([number, revision], map: "dispatches_number_revision_key")
   @@map("dispatches")
 }
 
@@ -1168,7 +1179,11 @@ model WastageEntryLine {
 /// POSTED | REVERSED (CHECK constraint). Its lines post IMPORT_IN godown movements.
 model VendorImport {
   id             String             @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
-  number         Int                @unique @default(autoincrement())
+  number         Int                @default(autoincrement())
+  revision       Int                @default(0)
+  replacesId     String?            @unique @map("replaces_id") @db.Uuid
+  replaces       VendorImport?      @relation("ImportRevisions", fields: [replacesId], references: [id], onDelete: NoAction, onUpdate: NoAction)
+  replacedBy     VendorImport?      @relation("ImportRevisions")
   importDate     DateTime           @map("import_date") @db.Date
   vendor         String
   billNo         String?            @map("bill_no")
@@ -1191,6 +1206,7 @@ model VendorImport {
   season Season? @relation(fields: [seasonId], references: [id], onDelete: NoAction, onUpdate: NoAction)
 
   @@index([seasonId], map: "vendor_imports_season_idx")
+  @@unique([number, revision], map: "vendor_imports_number_revision_key")
   @@map("vendor_imports")
 }
 

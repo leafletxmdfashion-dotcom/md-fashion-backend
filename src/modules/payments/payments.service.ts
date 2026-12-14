@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 
-import { prisma, Prisma, transaction } from "../../db/prisma";
+import { prisma, Prisma, transaction, type Db } from "../../db/prisma";
 import { factoryToday, monthAt } from "../../lib/business-date";
 import type { Calendar } from "../../lib/calendar";
 import { AppError, ErrorCode, errors } from "../../lib/errors";
@@ -26,7 +26,8 @@ import {
 // Earnings are posted by production documents; payments, advances, expenses, credits and
 // money received back are recorded here. The balance is the sum of the ledger:
 // positive = the business owes the person, negative = the person owes the business.
-// Nothing is edited or deleted; a wrong manual entry gets a linked reversal row.
+// Rows are never changed: deleting a manual entry posts an opposite entry on the same date (same
+// source), editing does that and posts the corrected entry. Both rows of a deleted pair are hidden.
 
 function fieldError(path: string, message: string): AppError {
   return new AppError(400, ErrorCode.VALIDATION_ERROR, message, { [path]: [message] });
@@ -45,7 +46,7 @@ export const ENTRIES = (karigarId?: string) => Prisma.sql`
          CASE WHEN l.type IN ('EARNING', 'EARNING_REVERSAL') THEN 'EARNING'
               WHEN COALESCE(o.type, l.type) IN ('OTHER_PLUS', 'OTHER_MINUS') THEN 'OTHER'
               WHEN l.type = 'ENTRY_REVERSAL' THEN o.type ELSE l.type END AS kind,
-         mk.name AS kind_name
+         mk.name AS kind_name, mk.id AS kind_id
   FROM karigar_ledger l
   LEFT JOIN karigar_ledger o ON l.type = 'ENTRY_REVERSAL' AND o.source_type = 'MANUAL'
        AND o.source_id = l.source_id AND o.karigar_id = l.karigar_id AND o.type <> 'ENTRY_REVERSAL'
@@ -117,6 +118,153 @@ const BUILT_IN_NAMES = new Set(MANUAL_TYPES.map((type) => LABEL[type]!.toLowerCa
 
 const nameTaken = (name: string) => errors.conflict(`"${name}" already exists. Pick it from the list instead.`);
 
+/** A manual entry that was deleted, or the opposite entry that deleted it. */
+const CANCELLED = (alias: string) => Prisma.sql`(${Prisma.raw(alias)}.source_type = 'MANUAL' AND EXISTS (
+  SELECT 1 FROM karigar_ledger r WHERE r.type = 'ENTRY_REVERSAL' AND r.source_type = 'MANUAL'
+    AND r.source_id = ${Prisma.raw(alias)}.source_id AND r.karigar_id = ${Prisma.raw(alias)}.karigar_id))`;
+
+/** A manual entry still in force, locked; what Edit and Delete work on. */
+export interface ManualEntry {
+  id: string;
+  karigarId: string;
+  karigarName: string;
+  type: string;
+  amount: string;
+  sourceId: string;
+  description: string;
+  date: string;
+  createdById: string;
+  createdAt: Date;
+}
+
+export async function loadManualEntry(tx: Db, id: string, lock: boolean): Promise<ManualEntry | null> {
+  const [row] = await tx.$queryRaw<
+    {
+      id: string;
+      karigar_id: string;
+      karigar_name: string;
+      type: string;
+      amount: string;
+      source_type: string;
+      source_id: string;
+      description: string;
+      date: string;
+      created_by: string;
+      created_at: Date;
+      cancelled: boolean;
+    }[]
+  >`
+    SELECT l.id, l.karigar_id, k.name AS karigar_name, l.type, l.amount::text AS amount, l.source_type, l.source_id,
+           l.description, l.entry_date::text AS date, l.created_by, l.created_at, ${CANCELLED("l")} AS cancelled
+    FROM karigar_ledger l JOIN karigars k ON k.id = l.karigar_id WHERE l.id = ${id}::uuid`;
+
+  if (!row || row.source_type !== "MANUAL" || !REVERSIBLE_TYPES.includes(row.type) || row.cancelled) return null;
+  // Serializes changes to one entry; the unique (source, person, type) key is the final guard.
+  if (lock) await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${row.source_id}))`;
+
+  return {
+    id: row.id,
+    karigarId: row.karigar_id,
+    karigarName: row.karigar_name,
+    type: row.type,
+    amount: row.amount,
+    sourceId: row.source_id,
+    description: row.description,
+    date: row.date,
+    createdById: row.created_by,
+    createdAt: row.created_at,
+  };
+}
+
+/** The opposite entry on the entry's own date, so every balance reads as if it was never entered. */
+async function cancelManualEntry(tx: Db, actor: AuthContext, entry: ManualEntry, note: string): Promise<void> {
+  await tx.karigarLedgerEntry.create({
+    data: {
+      karigarId: entry.karigarId,
+      entryDate: new Date(entry.date),
+      type: "ENTRY_REVERSAL",
+      payMode: "MANUAL",
+      quantity: 0,
+      rate: 0,
+      amount: new Prisma.Decimal(entry.amount).negated().toFixed(2),
+      sourceType: "MANUAL",
+      sourceId: entry.sourceId,
+      description: `${note}: ${entry.description}`.slice(0, 500),
+      createdById: actor.user.id,
+    },
+  });
+}
+
+/** Deletes a manual entry (its own *_DELETED event, with the Undo everything chain if any). */
+export async function removeManualEntry(
+  tx: Db,
+  actor: AuthContext,
+  entry: ManualEntry,
+  reason: string | null,
+  ctx: { chainId: string | null; meta: ClientMeta },
+): Promise<void> {
+  await cancelManualEntry(tx, actor, entry, reason ? `Deleted (${reason})` : "Deleted");
+  await recordAudit(tx, {
+    type: "LEDGER_ENTRY_DELETED",
+    ...audit(actor, ctx.meta),
+    metadata: {
+      entryId: entry.id,
+      karigarId: entry.karigarId,
+      type: entry.type,
+      amount: entry.amount,
+      reason,
+      chainId: ctx.chainId,
+    },
+  });
+}
+
+/** Why an entry cannot be edited or deleted here: missing, an earning, or already deleted. */
+async function notCorrectable(tx: Db, id: string): Promise<AppError> {
+  const found = await tx.karigarLedgerEntry.findUnique({ where: { id }, select: { id: true } });
+
+  if (!found) return errors.notFound("Ledger entry");
+
+  return errors.conflict(
+    "Only payments, advances, expenses, credits and money received back are changed here, and this one may already be deleted. Earnings change with their own work entry.",
+  );
+}
+
+/** A new manual entry's row (shared by Record and Edit). */
+async function postManual(tx: Db, actor: AuthContext, input: EntryInput) {
+  const kind = input.kindId ? await tx.moneyEntryKind.findUnique({ where: { id: input.kindId } }) : null;
+
+  if (input.kindId && !kind?.active) throw fieldError("type", "Choose what this is.");
+
+  // SAFETY: the schema allows exactly one of type / kindId, so type is set when there is no kind.
+  const type = kind ? (kind.sign > 0 ? "OTHER_PLUS" : "OTHER_MINUS") : input.type!;
+  const sign = kind ? kind.sign : SIGN[input.type!];
+  const method = kind && !kind.movesMoney ? null : input.method;
+  const amount = toPaisa(input.amount) * BigInt(sign);
+  const description = [kind?.name ?? LABEL[type], input.category, input.note].filter(Boolean).join(" · ").slice(0, 500);
+  const entry = await tx.karigarLedgerEntry.create({
+    data: {
+      karigarId: input.karigarId,
+      entryDate: new Date(input.entryDate),
+      type,
+      kindId: kind?.id ?? null,
+      payMode: "MANUAL",
+      quantity: 0,
+      rate: 0,
+      amount: paisaText(amount),
+      sourceType: "MANUAL",
+      sourceId: randomUUID(),
+      description,
+      method,
+      category: input.category,
+      reference: input.reference,
+      createdById: actor.user.id,
+    },
+    select: { id: true },
+  });
+
+  return { id: entry.id, type, kind: kind?.name ?? null, amount: paisaText(amount) };
+}
+
 const isDuplicate = (error: unknown) => error instanceof Prisma.PrismaClientKnownRequestError && error.code === "P2002";
 
 const EMPTY_LEDGER = { entries: [], total: 0, summary: { credit: "0.00", debit: "0.00", net: "0.00" } };
@@ -132,10 +280,13 @@ async function ledger(query: LedgerQuery) {
   }
 
   const filter = where(clauses);
-  // The running balance is taken over each person's whole ledger, before any filter.
+  // A deleted entry and the opposite entry that cancelled it net to zero: hidden together (and left
+  // out of the running balance, so balances read as if neither was entered) unless asked for.
+  const live = query.deleted ? Prisma.empty : Prisma.sql`WHERE NOT ${CANCELLED("e")}`;
+  // The running balance is taken over each person's whole ledger, before any other filter.
   const from = Prisma.sql`
     FROM (SELECT e.*, sum(e.amount) OVER (PARTITION BY e.karigar_id ORDER BY e.entry_date, e.seq) AS running
-          FROM (${ENTRIES(query.karigarId)}) e) x
+          FROM (${ENTRIES(query.karigarId)}) e ${live}) x
     JOIN karigars k ON k.id = x.karigar_id
     JOIN users u ON u.id = x.created_by`;
 
@@ -147,6 +298,7 @@ async function ledger(query: LedgerQuery) {
         type: string;
         kind: string;
         kind_name: string | null;
+        kind_id: string | null;
         amount: string;
         running: string;
         description: string;
@@ -163,7 +315,7 @@ async function ledger(query: LedgerQuery) {
       }[]
     >`
       SELECT x.id, x.entry_date::text AS entry_date, x.type, x.kind, x.kind_name, x.amount::text AS amount, x.running::text AS running,
-             x.description, x.method, x.category, x.reference, x.source_type,
+             x.description, x.method, x.category, x.reference, x.source_type, x.kind_id,
              (x.source_type = 'MANUAL' AND x.type <> 'ENTRY_REVERSAL' AND EXISTS (
                SELECT 1 FROM karigar_ledger r WHERE r.type = 'ENTRY_REVERSAL' AND r.source_type = 'MANUAL'
                  AND r.source_id = x.source_id AND r.karigar_id = x.karigar_id)) AS reversed,
@@ -183,6 +335,7 @@ async function ledger(query: LedgerQuery) {
       kind: row.kind,
       label: entryLabel(row.type, row.kind_name),
       kindName: row.kind_name,
+      kindId: row.kind_id,
       amount: money(row.amount),
       balance: money(row.running),
       description: row.description,
@@ -412,41 +565,8 @@ export const paymentsService = {
 
     if (!karigar) throw fieldError("karigarId", "Choose the person.");
 
-    const kind = input.kindId ? await prisma.moneyEntryKind.findUnique({ where: { id: input.kindId } }) : null;
-
-    if (input.kindId && !kind?.active) throw fieldError("type", "Choose what this is.");
-
-    // SAFETY: the schema allows exactly one of type / kindId, so type is set when there is no kind.
-    const type = kind ? (kind.sign > 0 ? "OTHER_PLUS" : "OTHER_MINUS") : input.type!;
-    const sign = kind ? kind.sign : SIGN[input.type!];
-    const method = kind && !kind.movesMoney ? null : input.method;
-    const amount = toPaisa(input.amount) * BigInt(sign);
-    const description = [kind?.name ?? LABEL[type], input.category, input.note]
-      .filter(Boolean)
-      .join(" · ")
-      .slice(0, 500);
-
     const id = await transaction(async (tx) => {
-      const entry = await tx.karigarLedgerEntry.create({
-        data: {
-          karigarId: input.karigarId,
-          entryDate: new Date(input.entryDate),
-          type,
-          kindId: kind?.id ?? null,
-          payMode: "MANUAL",
-          quantity: 0,
-          rate: 0,
-          amount: paisaText(amount),
-          sourceType: "MANUAL",
-          sourceId: randomUUID(),
-          description,
-          method,
-          category: input.category,
-          reference: input.reference,
-          createdById: actor.user.id,
-        },
-        select: { id: true },
-      });
+      const entry = await postManual(tx, actor, input);
 
       await recordAudit(tx, {
         type: "LEDGER_ENTRY_POSTED",
@@ -454,9 +574,9 @@ export const paymentsService = {
         metadata: {
           entryId: entry.id,
           karigarId: input.karigarId,
-          type,
-          kind: kind?.name ?? null,
-          amount: paisaText(amount),
+          type: entry.type,
+          kind: entry.kind,
+          amount: entry.amount,
         },
       });
 
@@ -464,6 +584,56 @@ export const paymentsService = {
     });
 
     return this.entry(id);
+  },
+
+  /** Fixes a manual entry: the old one is deleted on its own date and the corrected one posted. */
+  async edit(actor: AuthContext, id: string, input: EntryInput, meta: ClientMeta) {
+    const karigar = await prisma.karigar.findUnique({ where: { id: input.karigarId }, select: { id: true } });
+
+    if (!karigar) throw fieldError("karigarId", "Choose the person.");
+
+    const newId = await transaction(async (tx) => {
+      const old = await loadManualEntry(tx, id, true);
+
+      if (!old) throw await notCorrectable(tx, id);
+
+      const before = await this.entry(id);
+
+      await cancelManualEntry(tx, actor, old, "Edited");
+      const entry = await postManual(tx, actor, input);
+
+      await recordAudit(tx, {
+        type: "LEDGER_ENTRY_EDITED",
+        ...audit(actor, meta),
+        metadata: {
+          entryId: entry.id,
+          replacesId: id,
+          karigarId: input.karigarId,
+          before: {
+            person: before.karigar.name,
+            type: before.type,
+            amount: before.amount,
+            date: before.date,
+            method: before.method,
+          },
+          after: { type: entry.type, amount: entry.amount, date: input.entryDate, method: input.method },
+        },
+      });
+
+      return entry.id;
+    });
+
+    return this.entry(newId);
+  },
+
+  async remove(actor: AuthContext, id: string, reason: string | null, meta: ClientMeta) {
+    await transaction(async (tx) => {
+      const entry = await loadManualEntry(tx, id, true);
+
+      if (!entry) throw await notCorrectable(tx, id);
+
+      await removeManualEntry(tx, actor, entry, reason, { chainId: null, meta });
+    });
   },
 
   async entry(id: string) {
