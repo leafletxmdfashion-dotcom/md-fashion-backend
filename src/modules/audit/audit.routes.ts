@@ -137,9 +137,9 @@ function clauses(query: AuditQuery): Prisma.Sql[] {
   return sql;
 }
 
-const FROM = Prisma.sql`FROM audit_events e LEFT JOIN users t ON t.id = e.target_user_id`;
+export const FROM = Prisma.sql`FROM audit_events e LEFT JOIN users t ON t.id = e.target_user_id`;
 
-interface Row {
+export interface Row {
   id: string;
   event_type: string;
   created_at: Date;
@@ -182,7 +182,7 @@ export function describeDevice(userAgent: string | null): { browser: string; os:
   return { browser: browser.trim(), os, mobile: /Mobi|Android|iPhone|iPad/.test(ua) };
 }
 
-function toEvent(row: Row) {
+export function toEvent(row: Row) {
   const info = eventInfo(row.event_type);
   const entityKey = ENTITY_KEYS.find((key) => typeof row.metadata[key] === "string");
   const reason = typeof row.metadata.reason === "string" ? row.metadata.reason : null;
@@ -216,7 +216,7 @@ function toEvent(row: Row) {
   };
 }
 
-const SELECT = Prisma.sql`
+export const SELECT = Prisma.sql`
   SELECT e.id, e.event_type, e.created_at, e.actor_user_id, e.actor_name, e.actor_role_key, e.actor_role_name,
          e.target_user_id, t.name AS target_name, COALESCE(t.email, t.phone) AS target_login, e.session_id,
          host(e.ip_address) AS ip, e.user_agent, e.request_id, e.metadata`;

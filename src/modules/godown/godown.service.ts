@@ -5,8 +5,10 @@ import { AppError, ErrorCode, errors } from "../../lib/errors";
 import { columnFilters, contains, orderBy, page, where } from "../../lib/list-query";
 import { activeAtSeason, throughSeason } from "../../lib/season-query";
 import { compareSizes } from "../../lib/sizes";
+import { canCorrect } from "../../lib/can-correct";
 import { recordAudit } from "../audit/audit.service";
 import type { AuthContext, ClientMeta } from "../sessions/session.types";
+import { notReplaced } from "./godown-blockers";
 import {
   DISPATCH_COLUMNS,
   LOT_COLUMNS,
@@ -269,6 +271,110 @@ export async function stockValues(articleIds?: string[], asOf?: string, seasonId
   );
 }
 
+/** A live dispatch, as Edit and Delete work on it. */
+export interface DispatchDoc {
+  id: string;
+  number: number;
+  revision: number;
+  date: string;
+  party: string;
+  challan: string | null;
+  notes: string | null;
+  pieces: number;
+  createdById: string;
+  createdAt: Date;
+  lines: { articleId: string; name: string; sizeLabel: string; quantity: number }[];
+}
+
+export async function loadDispatch(tx: Tx, id: string, lock: boolean): Promise<DispatchDoc | null> {
+  const [row] = lock
+    ? await tx.$queryRaw<{ status: string }[]>`SELECT status FROM dispatches WHERE id = ${id}::uuid FOR UPDATE`
+    : await tx.$queryRaw<{ status: string }[]>`SELECT status FROM dispatches WHERE id = ${id}::uuid`;
+
+  if (!row || row.status !== "POSTED") return null;
+
+  const dispatch = await tx.dispatch.findUniqueOrThrow({
+    where: { id },
+    include: {
+      movements: { where: { type: "DISPATCH" }, orderBy: { seq: "asc" }, include: { article: { select: { name: true } } } },
+    },
+  });
+
+  return {
+    id,
+    number: dispatch.number,
+    revision: dispatch.revision,
+    date: dispatch.dispatchDate.toISOString().slice(0, 10),
+    party: dispatch.party,
+    challan: dispatch.challan,
+    notes: dispatch.notes,
+    pieces: dispatch.pieces,
+    createdById: dispatch.createdById,
+    createdAt: dispatch.createdAt,
+    lines: dispatch.movements.map((move) => ({
+      articleId: move.articleId,
+      name: move.article.name,
+      sizeLabel: move.sizeLabel,
+      quantity: move.qtyOut,
+    })),
+  };
+}
+
+/** Puts a dispatch's pieces back, dated on the dispatch, and marks it deleted (reason optional). */
+async function cancelDispatch(tx: Tx, actor: AuthContext, doc: DispatchDoc, reason: string | null) {
+  await lockStock(tx, doc.lines);
+  await tx.godownMovement.createMany({
+    data: doc.lines.map((line) => ({
+      articleId: line.articleId,
+      sizeLabel: line.sizeLabel,
+      movementDate: new Date(doc.date),
+      type: "DISPATCH_REVERSAL",
+      qtyIn: line.quantity,
+      dispatchId: doc.id,
+      reason,
+      createdById: actor.user.id,
+    })),
+  });
+  await tx.dispatch.update({
+    where: { id: doc.id },
+    data: { status: "REVERSED", reversedAt: new Date(), reversedById: actor.user.id, reversalReason: reason },
+  });
+}
+
+export async function removeDispatch(
+  tx: Tx,
+  actor: AuthContext,
+  doc: DispatchDoc,
+  reason: string | null,
+  ctx: { chainId: string | null; meta: ClientMeta },
+) {
+  await cancelDispatch(tx, actor, doc, reason);
+  await recordAudit(tx, {
+    type: "DISPATCH_DELETED",
+    ...audit(actor, ctx.meta),
+    metadata: { dispatchId: doc.id, number: dispatchNumber(doc.number), pieces: doc.pieces, reason, chainId: ctx.chainId },
+  });
+}
+
+async function correctableDispatch(tx: Tx, actor: AuthContext, id: string): Promise<DispatchDoc> {
+  const doc = await loadDispatch(tx, id, true);
+
+  if (!doc) {
+    const exists = await tx.dispatch.findUnique({ where: { id }, select: { id: true } });
+    if (!exists) throw errors.notFound("Dispatch");
+    throw errors.conflict("This dispatch was changed or deleted since you opened it. Reload to see the current one.");
+  }
+  if (!canCorrect(actor, "godown.manage", doc)) throw errors.forbidden();
+
+  return doc;
+}
+
+const lineKey = (lines: { articleId: string; sizeLabel: string; quantity: number }[]) =>
+  lines
+    .map((line) => `${line.articleId}|${line.sizeLabel}|${line.quantity}`)
+    .sort()
+    .join(",");
+
 export const godownService = {
   /**
    * Every item (design) with lots or godown stock, all its lots added together: how many are
@@ -524,6 +630,8 @@ export const godownService = {
   async listDispatches(query: DispatchListQuery) {
     const clauses = columnFilters(DISPATCH_COLUMNS, query);
 
+    clauses.push(query.deleted ? notReplaced("d", "dispatches") : Prisma.sql`d.status = 'POSTED'`);
+
     if (query.search) {
       const pattern = contains(query.search);
 
@@ -545,12 +653,13 @@ export const godownService = {
           status: string;
           items: string;
           created_by: string;
+          created_by_id: string;
         }[]
       >`
         SELECT d.id, d.number, d.dispatch_date::text AS dispatch_date, d.party, d.challan, d.pieces, d.status,
                (SELECT string_agg(DISTINCT a.name, ', ') FROM godown_movements m JOIN articles a ON a.id = m.article_id
                 WHERE m.dispatch_id = d.id AND m.type = 'DISPATCH') AS items,
-               u.name AS created_by
+               u.name AS created_by, d.created_by AS created_by_id
         FROM dispatches d JOIN users u ON u.id = d.created_by
         ${filter} ${orderBy(DISPATCH_COLUMNS, query, "d.dispatch_date DESC", "d.number DESC")} ${page(query)}`,
       prisma.$queryRaw<{ total: number; posted: number; pieces: number; parties: number }[]>`
@@ -571,6 +680,7 @@ export const godownService = {
         status: row.status,
         items: row.items,
         createdBy: row.created_by,
+        createdById: row.created_by_id,
       })),
       total: summary!.total,
       summary: { dispatches: summary!.posted, pieces: summary!.pieces, parties: summary!.parties },
@@ -594,9 +704,15 @@ export const godownService = {
 
     if (!dispatch) throw errors.notFound("Dispatch");
 
+    const replacedBy = await prisma.dispatch.findUnique({ where: { replacesId: id }, select: { id: true } });
+
     return {
       id: dispatch.id,
       number: dispatch.number,
+      revision: dispatch.revision,
+      replacesId: dispatch.replacesId,
+      replacedById: replacedBy?.id ?? null,
+      createdById: dispatch.createdById,
       status: dispatch.status,
       date: dispatch.dispatchDate.toISOString().slice(0, 10),
       party: dispatch.party,
@@ -678,6 +794,108 @@ export const godownService = {
     });
 
     return this.getDispatch(id);
+  },
+
+  async removeDispatch(actor: AuthContext, id: string, reason: string | null, meta: ClientMeta) {
+    await transaction(async (tx) => {
+      const doc = await correctableDispatch(tx, actor, id);
+      await removeDispatch(tx, actor, doc, reason, { chainId: null, meta });
+    });
+  },
+
+  /**
+   * Fixes a dispatch. Party, challan and notes alone change in place; a new date or new lines replace
+   * it (same number, next revision): its pieces go back on its own date and the corrected ones go out.
+   */
+  async editDispatch(actor: AuthContext, id: string, input: DispatchInput, meta: ClientMeta) {
+    const newId = await transaction(async (tx) => {
+      const old = await correctableDispatch(tx, actor, id);
+      const before = { date: old.date, party: old.party, challan: old.challan, notes: old.notes, pieces: old.pieces };
+
+      if (old.date === input.dispatchDate && lineKey(old.lines) === lineKey(input.lines)) {
+        await tx.dispatch.update({
+          where: { id },
+          data: { party: input.party, challan: input.challan, notes: input.notes },
+        });
+        await recordAudit(tx, {
+          type: "DISPATCH_EDITED",
+          ...audit(actor, meta),
+          metadata: { dispatchId: id, before, after: { party: input.party, challan: input.challan, notes: input.notes } },
+        });
+        return id;
+      }
+
+      // Stock rows of every size either version touches, before anything is written.
+      const balances = await lockStock(tx, [...old.lines, ...input.lines]);
+      const articles = await tx.article.findMany({
+        where: { id: { in: [...new Set(input.lines.map((line) => line.articleId))] } },
+        select: { id: true, name: true },
+      });
+      const nameOf = new Map(articles.map((article) => [article.id, article.name]));
+      const back = (line: { articleId: string; sizeLabel: string }) =>
+        old.lines
+          .filter((item) => item.articleId === line.articleId && item.sizeLabel === line.sizeLabel)
+          .reduce((sum, item) => sum + item.quantity, 0);
+
+      input.lines.forEach((line, index) => {
+        const name = nameOf.get(line.articleId);
+        if (!name) throw fieldError(`lines.${index}.articleId`, "This item no longer exists. Reload and try again.");
+        const available = (balances.get(`${line.articleId}|${line.sizeLabel}`) ?? 0) + back(line);
+        if (line.quantity > available) {
+          throw fieldError(
+            `lines.${index}.quantity`,
+            available === 0
+              ? `No ${name} ${line.sizeLabel} pieces are in the godown.`
+              : `Only ${pcs(available)} of ${name} ${line.sizeLabel} can go (with this dispatch's own pieces back).`,
+          );
+        }
+      });
+
+      await cancelDispatch(tx, actor, old, null);
+
+      const date = new Date(input.dispatchDate);
+      const pieces = input.lines.reduce((sum, line) => sum + line.quantity, 0);
+      const next = await tx.dispatch.create({
+        data: {
+          number: old.number,
+          revision: old.revision + 1,
+          replacesId: old.id,
+          dispatchDate: date,
+          party: input.party,
+          challan: input.challan,
+          notes: input.notes,
+          pieces,
+          createdById: actor.user.id,
+        },
+        select: { id: true },
+      });
+
+      await tx.godownMovement.createMany({
+        data: input.lines.map((line) => ({
+          articleId: line.articleId,
+          sizeLabel: line.sizeLabel,
+          movementDate: date,
+          type: "DISPATCH",
+          qtyOut: line.quantity,
+          dispatchId: next.id,
+          createdById: actor.user.id,
+        })),
+      });
+      await recordAudit(tx, {
+        type: "DISPATCH_EDITED",
+        ...audit(actor, meta),
+        metadata: {
+          dispatchId: next.id,
+          replacesId: old.id,
+          before,
+          after: { date: input.dispatchDate, party: input.party, challan: input.challan, notes: input.notes, pieces },
+        },
+      });
+
+      return next.id;
+    });
+
+    return this.getDispatch(newId);
   },
 
   async reverseDispatch(actor: AuthContext, id: string, reason: string, meta: ClientMeta) {

@@ -1,7 +1,8 @@
 import { isUniqueViolation, prisma, transaction, type Db } from "../../db/prisma";
+import { canCorrect } from "../../lib/can-correct";
 import { AppError, ErrorCode, errors } from "../../lib/errors";
-import { recordAudit } from "../audit/audit.service";
-import { recostProvisionalCutting } from "../cutting/cutting.service";
+import { recordAudit, type AuditValue } from "../audit/audit.service";
+import { recostCutting, recostProvisionalCutting } from "../cutting/cutting.service";
 import { getSettings } from "../settings/settings";
 import type { AuthContext, ClientMeta } from "../sessions/session.types";
 import { fabricRepository, inwardRepository, type FabricDto, type InwardDto } from "./fabric.repository";
@@ -10,11 +11,14 @@ import {
   type AddBillInput,
   type AdjustmentInput,
   type CreateInwardInput,
+  type EditInwardInput,
+  type EditInwardValues,
   type FabricListQuery,
   type InwardListQuery,
   type MovementListQuery,
   type UpdateFabricInput,
 } from "./fabric.schema";
+import { stockBlockers } from "./stock-blockers";
 
 function fieldError(field: string, message: string): AppError {
   return new AppError(400, ErrorCode.VALIDATION_ERROR, message, { [field]: [message] });
@@ -32,7 +36,12 @@ function audit(actor: AuthContext, meta: ClientMeta) {
  * with a generated code when new. A reorder level or description sent with the
  * purchase becomes the fabric's; one left out keeps the fabric's own.
  */
-async function resolveFabric(tx: Db, actor: AuthContext, input: CreateInwardInput, meta: ClientMeta): Promise<string> {
+async function resolveFabric(
+  tx: Db,
+  actor: AuthContext,
+  input: Pick<CreateInwardInput, "fabricName" | "unit" | "lowStockThreshold" | "description">,
+  meta: ClientMeta,
+): Promise<string> {
   let found = await fabricRepository.lockByName(tx, input.fabricName);
   if (!found) {
     // A new fabric with no reorder level typed gets the default from Settings (if one is set).
@@ -137,14 +146,134 @@ export const fabricService = {
     });
   },
 
+  async overview(id: string, seasonId: string | undefined) {
+    if (!(await fabricRepository.findById(prisma, id))) throw errors.notFound("Fabric");
+    return fabricRepository.overview(id, seasonId);
+  },
+
   listMovements(query: MovementListQuery) {
     return fabricRepository.listMovements(query);
   },
 
-  ledgerSummary(fabricId: string, range: { from?: string | undefined; to?: string | undefined; seasonId?: string | undefined }) {
+  ledgerSummary(fabricId: string, range: Parameters<typeof fabricRepository.ledgerSummary>[1]) {
     return fabricRepository.ledgerSummary(fabricId, range);
   },
 };
+
+/** "FI-0012": the purchase number people see (same as the register). */
+export const inwardNumber = (number: number) => `FI-${String(number).padStart(4, "0")}`;
+
+const STALE = "This purchase was changed or deleted since you opened it. Reload to see the latest.";
+
+/** A live purchase, locked, that the actor may edit or delete. */
+async function editable(tx: Db, actor: AuthContext, id: string): Promise<InwardDto> {
+  const inward = await inwardRepository.findById(tx, id, true);
+  if (!inward) throw errors.notFound("Purchase");
+  if (!canCorrect(actor, "fabric.reverse", inward)) throw errors.forbidden();
+  if (inward.reversal) throw errors.conflict(STALE);
+  return inward;
+}
+
+/**
+ * Stops a change that would leave the fabric short on any day: the cuttings that used the fabric
+ * come back as blockers, to change or delete first (or Undo everything).
+ */
+async function assertStockCovers(tx: Db, inward: InwardDto, changes: { date: string; quantity: number }[]) {
+  const { blockers, covered } = await stockBlockers(tx, inward.fabric.id, changes);
+  if (blockers.length > 0) {
+    throw errors.blocked(
+      `Cutting has used this ${inward.fabric.name}. Change or delete these cuttings first.`,
+      blockers,
+    );
+  }
+  if (!covered) {
+    throw errors.conflict(`Not enough ${inward.fabric.name} would be left in stock on some days for this change.`);
+  }
+}
+
+/**
+ * Cutting priced from this fabric after a purchase changed: provisional cost once no bill is pending,
+ * and open lots cut from `fromDate` on at the corrected average. Returns how many batches changed.
+ */
+async function recost(tx: Db, actor: AuthContext, fabricId: string, fromDate: string): Promise<number> {
+  const provisional = await recostProvisionalCutting(tx, actor, fabricId);
+  const corrected = await recostCutting(tx, actor, fabricId, fromDate);
+  return new Set([...provisional, ...corrected]).size;
+}
+
+/** Deletes a purchase: cancelled on its own date, stock and average rate taken back. */
+export async function removeInward(
+  tx: Db,
+  actor: AuthContext,
+  inward: InwardDto,
+  reason: string | null,
+  ctx: { chainId: string | null; meta: ClientMeta },
+): Promise<void> {
+  await fabricRepository.lock(tx, inward.fabric.id);
+  await assertStockCovers(tx, inward, [{ date: inward.inwardDate, quantity: -inward.quantity }]);
+  await inwardRepository.markReversed(tx, inward.id, actor.user.id, reason);
+  await fabricRepository.addMovement(tx, {
+    fabricId: inward.fabric.id,
+    date: inward.inwardDate,
+    type: "PURCHASE_REVERSAL",
+    quantity: inward.quantity,
+    inwardId: inward.id,
+    reason,
+    createdBy: actor.user.id,
+  });
+  const recosted = await recost(tx, actor, inward.fabric.id, inward.inwardDate);
+  await recordAudit(tx, {
+    type: "FABRIC_INWARD_DELETED",
+    ...audit(actor, ctx.meta),
+    metadata: {
+      inwardId: inward.id,
+      number: inward.number,
+      fabricId: inward.fabric.id,
+      quantity: inward.quantity,
+      rate: inward.rate,
+      reason,
+      chainId: ctx.chainId,
+      recostedBatches: recosted,
+    },
+  });
+}
+
+/**
+ * Where a purchase whose fabric name was corrected belongs: an existing fabric of that name (same
+ * unit), else the typo fabric itself renamed when it has nothing but this purchase, else a new fabric.
+ */
+async function fabricFor(tx: Db, actor: AuthContext, old: InwardDto, name: string | undefined, meta: ClientMeta) {
+  if (name === undefined || name.toLowerCase() === old.fabric.name.toLowerCase()) return old.fabric.id;
+
+  const found = await fabricRepository.lockByName(tx, name);
+  if (found) {
+    if (found.unit !== old.fabric.unit) {
+      const unit = found.unit === "KG" ? "kilograms" : "metres";
+      throw fieldError("fabricName", `${found.name} is bought in ${unit}. Choose a fabric bought in the same unit.`);
+    }
+    return found.id;
+  }
+
+  if (await fabricRepository.onlyHas(tx, old.fabric.id, old.id)) {
+    await tx.fabric.update({ where: { id: old.fabric.id }, data: { name } });
+    await recordAudit(tx, {
+      type: "FABRIC_UPDATED",
+      ...audit(actor, meta),
+      metadata: { fabricId: old.fabric.id, fields: ["name"], before: { name: old.fabric.name }, after: { name } },
+    });
+    return old.fabric.id;
+  }
+
+  return resolveFabric(
+    tx,
+    actor,
+    { fabricName: name, unit: old.fabric.unit as CreateInwardInput["unit"], description: undefined },
+    meta,
+  );
+}
+
+const TEXT_FIELDS = ["supplier", "invoiceRef", "notes"] as const;
+const VALUE_FIELDS = ["inwardDate", "quantity", "rate"] as const;
 
 export const inwardService = {
   list(query: InwardListQuery) {
@@ -205,6 +334,111 @@ export const inwardService = {
         metadata: { inwardId: id, fabricId: inward.fabric.id, rate: input.rate, recostedBatches: recosted.length },
       });
       return { inward: (await inwardRepository.findById(tx, id))!, recostedBatches: recosted.length };
+    });
+  },
+
+  async get(id: string): Promise<InwardDto> {
+    const inward = await inwardRepository.findById(prisma, id);
+    if (!inward) throw errors.notFound("Purchase");
+    return inward;
+  },
+
+  /**
+   * Fixes a purchase. Supplier, invoice and notes change in place. A new date, quantity or rate
+   * posts the corrected version first (same number, next revision), then cancels the old one on its
+   * own date, so stock and the average rate move by the difference only. Blocked while cutting
+   * needs the fabric the change takes away. Returns the live version.
+   */
+  async edit(actor: AuthContext, id: string, input: EditInwardInput, meta: ClientMeta): Promise<InwardDto> {
+    return transaction(async (tx) => {
+      const old = await editable(tx, actor, id);
+      if (input.rate !== undefined && !actor.user.permissions.has("costing.view")) throw errors.forbidden();
+
+      const next: EditInwardValues = { ...input, rate: input.rate === undefined ? old.rate : input.rate };
+      const fabricId = await fabricFor(tx, actor, old, input.fabricName, meta);
+      const moved = fabricId !== old.fabric.id;
+      const fields = [...VALUE_FIELDS, ...TEXT_FIELDS].filter((field) => next[field] !== old[field]);
+      // A typo fabric renamed in place: the purchase itself may not change at all.
+      if (fields.length === 0 && !moved) return (await inwardRepository.findById(tx, id))!;
+
+      const before: Record<string, AuditValue> = Object.fromEntries(fields.map((field) => [field, old[field] ?? null]));
+      const after: Record<string, AuditValue> = Object.fromEntries(fields.map((field) => [field, next[field] ?? null]));
+      if (moved) {
+        before.fabric = old.fabric.name;
+        after.fabric = input.fabricName!;
+      }
+      const values = moved || fields.some((field) => (VALUE_FIELDS as readonly string[]).includes(field));
+
+      if (!values) {
+        await inwardRepository.updateText(tx, id, next);
+        await recordAudit(tx, {
+          type: "FABRIC_INWARD_EDITED",
+          ...audit(actor, meta),
+          metadata: {
+            inwardId: id,
+            number: old.number,
+            fabricId: old.fabric.id,
+            before,
+            after,
+          },
+        });
+        return (await inwardRepository.findById(tx, id))!;
+      }
+
+      // ponytail: two moves between the same two fabrics in opposite directions at once can deadlock;
+      // Postgres aborts one with a retryable error. Lock in id order if that ever shows up.
+      await fabricRepository.lock(tx, old.fabric.id);
+      if (moved) await fabricRepository.lock(tx, fabricId);
+      // The old fabric loses the old quantity; a moved purchase only adds to the new one.
+      await assertStockCovers(tx, old, [
+        { date: old.inwardDate, quantity: -old.quantity },
+        ...(moved ? [] : [{ date: next.inwardDate, quantity: next.quantity }]),
+      ]);
+      // New version first: stock never dips below zero in between.
+      const newId = await inwardRepository.createRevision(tx, old, next, fabricId, actor.user.id);
+      await fabricRepository.addMovement(tx, {
+        fabricId,
+        date: next.inwardDate,
+        type: "PURCHASE_IN",
+        quantity: next.quantity,
+        inwardId: newId,
+        createdBy: actor.user.id,
+      });
+      await inwardRepository.markReversed(tx, id, actor.user.id, null);
+      await fabricRepository.addMovement(tx, {
+        fabricId: old.fabric.id,
+        date: old.inwardDate,
+        type: "PURCHASE_REVERSAL",
+        quantity: old.quantity,
+        inwardId: id,
+        reason: `Edited (${inwardNumber(old.number)} revision ${old.revision + 1})`,
+        createdBy: actor.user.id,
+      });
+      const from = [old.inwardDate, next.inwardDate].sort()[0]!;
+      const recosted =
+        (await recost(tx, actor, old.fabric.id, from)) + (moved ? await recost(tx, actor, fabricId, from) : 0);
+      await recordAudit(tx, {
+        type: "FABRIC_INWARD_EDITED",
+        ...audit(actor, meta),
+        metadata: {
+          inwardId: newId,
+          replacesId: id,
+          number: old.number,
+          revision: old.revision + 1,
+          fabricId,
+          before,
+          after,
+          recostedBatches: recosted,
+        },
+      });
+      return (await inwardRepository.findById(tx, newId))!;
+    });
+  },
+
+  async remove(actor: AuthContext, id: string, reason: string | null, meta: ClientMeta): Promise<void> {
+    await transaction(async (tx) => {
+      const inward = await editable(tx, actor, id);
+      await removeInward(tx, actor, inward, reason, { chainId: null, meta });
     });
   },
 

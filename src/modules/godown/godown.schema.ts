@@ -126,7 +126,25 @@ export const movementListQuerySchema = z.object({
   ...columnQueryFields(MOVEMENT_COLUMNS),
 });
 
-export const dispatchListQuerySchema = z.object({ ...listPage, ...columnQueryFields(DISPATCH_COLUMNS) });
+export const dispatchListQuerySchema = z.object({
+  ...listPage,
+  /** "1": deleted dispatches too (never the older versions of an edited one). */
+  deleted: z
+    .enum(["1"])
+    .optional()
+    .transform((value) => value === "1"),
+  ...columnQueryFields(DISPATCH_COLUMNS),
+});
+
+/** Delete: the reason is optional. */
+export const deleteSchema = z.strictObject({
+  reason: z
+    .string()
+    .trim()
+    .max(500, "Keep this under 500 characters.")
+    .nullish()
+    .transform((value) => value || null),
+});
 
 export const lotListQuerySchema = z.object({
   ...listPage,

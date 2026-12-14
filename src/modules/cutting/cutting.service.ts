@@ -1322,9 +1322,41 @@ export async function recostProvisionalCutting(tx: Tx, actor: AuthContext, fabri
     SELECT b.id, b.lot_id FROM cutting_batches b JOIN production_lots l ON l.id = b.lot_id
     WHERE l.fabric_id = ${fabricId}::uuid AND b.cost_provisional AND b.status = 'FINALIZED'
     ORDER BY b.number FOR UPDATE OF b`;
-  const date = today();
 
-  for (const batch of batches) {
+  for (const batch of batches) await repriceBatch(tx, actor, batch, rate);
+
+  return batches.map((batch) => batch.id);
+}
+
+/**
+ * Re-prices cutting after a billed purchase of this fabric was edited or deleted: each finished
+ * batch cut on or after `fromDate`, in a lot not yet completed, is costed again at the average rate of
+ * the billed purchases dated on or before its cutting day. Completed lots keep their cost.
+ * Returns the batches whose rate changed. Called with the fabric locked.
+ */
+export async function recostCutting(tx: Tx, actor: AuthContext, fabricId: string, fromDate: string): Promise<string[]> {
+  const batches = await tx.$queryRaw<{ id: string; lot_id: string; rate: string | null; current: string | null }[]>`
+    SELECT b.id, b.lot_id,
+           (SELECT round(sum(i.amount) / nullif(sum(i.quantity), 0), 4)::text FROM fabric_inwards i
+            WHERE i.fabric_id = l.fabric_id AND i.reversed_at IS NULL AND i.bill_status = 'BILLED'
+              AND i.inward_date <= b.cutting_date) AS rate,
+           (SELECT max(r.fabric_rate)::text FROM cutting_rolls r WHERE r.batch_id = b.id AND r.status = 'FINALIZED')
+             AS current
+    FROM cutting_batches b JOIN production_lots l ON l.id = b.lot_id
+    WHERE l.fabric_id = ${fabricId}::uuid AND b.status = 'FINALIZED' AND NOT b.cost_provisional
+      AND l.status <> 'COMPLETED' AND b.cutting_date >= ${fromDate}::date
+    ORDER BY b.number FOR UPDATE OF b`;
+  const changed = batches.filter((batch) => batch.rate !== null && Number(batch.rate) !== Number(batch.current));
+
+  for (const batch of changed) await repriceBatch(tx, actor, batch, batch.rate!);
+
+  return changed.map((batch) => batch.id);
+}
+
+/** Reverses a finished batch's fabric cost lines and posts them again at `rate` (lot costs stay append-only). */
+async function repriceBatch(tx: Tx, actor: AuthContext, batch: { id: string; lot_id: string }, rate: string) {
+  const date = today();
+  {
     const rolls = await tx.cuttingRoll.findMany({
       where: { batchId: batch.id, status: "FINALIZED" },
       select: { consumedKg: true, wastageKg: true },
@@ -1391,6 +1423,4 @@ export async function recostProvisionalCutting(tx: Tx, actor: AuthContext, fabri
       data: { costProvisional: false, fabricCost: toDecimal(consumed + wastage, 2) },
     });
   }
-
-  return batches.map((batch) => batch.id);
 }

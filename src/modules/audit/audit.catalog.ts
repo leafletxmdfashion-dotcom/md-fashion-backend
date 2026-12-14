@@ -17,6 +17,7 @@ export const AUDIT_CATEGORIES = [
   "Costing",
   "Seasons",
   "Approvals & settings",
+  "Corrections",
 ] as const;
 
 export type AuditCategory = (typeof AUDIT_CATEGORIES)[number];
@@ -65,6 +66,8 @@ export const AUDIT_EVENTS = {
   FABRIC_UPDATED: e("Fabric edited", "Fabric", "notice"),
   FABRIC_INWARD_POSTED: e("Fabric purchase recorded", "Fabric"),
   FABRIC_INWARD_REVERSED: e("Fabric purchase reversed", "Fabric", "warning"),
+  FABRIC_INWARD_EDITED: e("Fabric purchase edited", "Fabric", "info"),
+  FABRIC_INWARD_DELETED: e("Fabric purchase deleted", "Fabric", "warning"),
   FABRIC_BILL_ADDED: e("Bill added to a fabric purchase", "Fabric", "notice"),
   FABRIC_STOCK_ADJUSTED: e("Fabric stock corrected", "Fabric", "warning"),
   KARIGAR_CREATED: e("Person added", "Teams & karigars"),
@@ -99,8 +102,12 @@ export const AUDIT_EVENTS = {
   PACKING_REVERSED: e("Packing reversed", "Packing", "warning"),
   DISPATCH_POSTED: e("Goods dispatched", "Godown"),
   DISPATCH_REVERSED: e("Dispatch reversed", "Godown", "warning"),
+  DISPATCH_EDITED: e("Dispatch edited", "Godown", "notice"),
+  DISPATCH_DELETED: e("Dispatch deleted", "Godown", "warning"),
   IMPORT_POSTED: e("Items imported from a vendor", "Godown"),
   IMPORT_REVERSED: e("Vendor import reversed", "Godown", "warning"),
+  IMPORT_EDITED: e("Vendor import edited", "Godown", "notice"),
+  IMPORT_DELETED: e("Vendor import deleted", "Godown", "warning"),
   GODOWN_ADJUSTED: e("Godown count corrected", "Godown", "warning"),
   LEDGER_ENTRY_POSTED: e("Payment or entry recorded", "Payments", "notice"),
   MONEY_KIND_SAVED: e("Kind of money entry added or changed", "Payments", "info"),
@@ -121,6 +128,9 @@ export const AUDIT_EVENTS = {
   STITCHING_RATE_SET: e("Stitching rate set or changed", "Stitching", "notice"),
   PACKING_RATE_SET: e("Packing rate set or changed", "Packing", "notice"),
   LEDGER_ENTRY_REVERSED: e("Payment or entry reversed", "Payments", "warning"),
+  LEDGER_ENTRY_EDITED: e("Payment or entry edited", "Payments", "notice"),
+  LEDGER_ENTRY_DELETED: e("Payment or entry deleted", "Payments", "warning"),
+  CHAIN_UNDONE: e("Entry undone with everything built on it", "Corrections", "warning"),
 } satisfies Record<AuditEventType, EventInfo>;
 
 export const AUDIT_TYPES = Object.keys(AUDIT_EVENTS) as AuditEventType[];

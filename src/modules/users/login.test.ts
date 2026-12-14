@@ -168,19 +168,19 @@ describe("adding a person with a login", () => {
     expect(twice.status).toBe(409);
   });
 
-  it("does not let an admin hand out a role at or above their own, nor anyone without users.manage", async () => {
+  it("lets an admin add another admin but never an owner, and nobody without users.manage", async () => {
     await createUser({ email: "admin@garment.test", role: "ADMIN" });
     const admin = await loggedInClient("admin@garment.test");
-    for (const roleKey of ["OWNER", "ADMIN"]) {
-      const res = await admin.send("post", "/api/v1/karigars", person({ phone: "9800000005", roleKey }));
-      expect(res.status).toBe(403);
-    }
+    const owner = await admin.send("post", "/api/v1/karigars", person({ phone: "9800000005", roleKey: "OWNER" }));
+    expect(owner.status).toBe(403);
+    const peer = await admin.send("post", "/api/v1/karigars", person({ phone: "9800000007", roleKey: "ADMIN" }));
+    expect(peer.status, JSON.stringify(peer.body)).toBe(201);
 
     await createUser({ email: "manager@garment.test", role: "MANAGER" });
     const manager = await loggedInClient("manager@garment.test");
     const res = await manager.send("post", "/api/v1/karigars", person({ phone: "9800000006", roleKey: "KARIGAR" }));
     expect(res.status).toBe(403);
-    expect((await sql("SELECT count(*)::int AS n FROM users WHERE phone IS NOT NULL")).rows[0].n).toBe(0);
+    expect((await sql("SELECT count(*)::int AS n FROM users WHERE phone IS NOT NULL")).rows[0].n).toBe(1);
   });
 });
 

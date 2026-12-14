@@ -119,6 +119,23 @@ export const PERMISSION_GROUPS = [
     ],
   },
   {
+    // Who may fix entries after the fact. Each area also has its own Edit & delete permission.
+    module: "Corrections",
+    permissions: [
+      {
+        key: "corrections.self",
+        label: "Fix own entries any day",
+        description:
+          "Edit or delete entries you entered yourself, on any day while the season is open. Not payments or advances.",
+      },
+      {
+        key: "corrections.cascade",
+        label: "Undo everything",
+        description: "Delete an entry together with every entry built on it, after a warning. Everything is logged.",
+      },
+    ],
+  },
+  {
     module: "Seasons",
     permissions: [
       { key: "seasons.view", label: "View seasons", description: "The seasons and what each one covers." },

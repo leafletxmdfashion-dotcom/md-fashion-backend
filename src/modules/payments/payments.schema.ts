@@ -105,6 +105,16 @@ export const kindUpdateSchema = z
 export type KindInput = z.infer<typeof kindSchema>;
 export type KindUpdate = z.infer<typeof kindUpdateSchema>;
 
+/** Delete: the reason is optional. */
+export const deleteEntrySchema = z.strictObject({
+  reason: z
+    .string()
+    .trim()
+    .max(300, "Keep this under 300 characters.")
+    .nullish()
+    .transform((value) => value || null),
+});
+
 export const reverseSchema = z.strictObject({
   reason: z.string().trim().min(3, "Give a reason (at least 3 characters).").max(300),
 });
@@ -118,6 +128,11 @@ const listPage = {
 export const ledgerQuerySchema = z.object({
   ...listPage,
   karigarId: z.uuid().optional(),
+  /** "1": also list deleted entries and the opposite entries that cancelled them. */
+  deleted: z
+    .enum(["1"])
+    .optional()
+    .transform((value) => value === "1"),
   ...columnQueryFields(LEDGER_COLUMNS),
 });
 

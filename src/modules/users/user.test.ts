@@ -57,10 +57,15 @@ describe("authorization", () => {
 });
 
 describe("privilege escalation guards", () => {
-  it("an admin cannot invite at or above its own rank", async () => {
+  it("an admin can add another admin, never an owner, and cannot manage that admin", async () => {
     await setup();
     const admin = await loggedInClient("admin@garment.test");
-    for (const roleKey of ["OWNER", "ADMIN"]) {
+    const peer = await admin.send("post", "/api/v1/users/invitations", { email: "peer@x.test", name: "Peer", roleKey: "ADMIN" });
+    expect(peer.status, JSON.stringify(peer.body)).toBe(201);
+    const peerId = peer.body.data.invitation.userId as string;
+    expect((await admin.send("post", `/api/v1/users/${peerId}/disable`)).status).toBe(403);
+    {
+      const roleKey = "OWNER";
       const res = await admin.send("post", "/api/v1/users/invitations", {
         email: `${roleKey}@x.test`,
         name: "X",

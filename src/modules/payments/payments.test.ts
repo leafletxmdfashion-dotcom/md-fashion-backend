@@ -211,8 +211,9 @@ describe("the business's own kinds of entry", () => {
     expect(reversed.status, JSON.stringify(reversed.body)).toBe(200);
     expect((await people(owner, "?search=ram")).people[0]).toMatchObject({ balance: "355.00" });
 
-    // A reversal still counts under the kind it undoes.
-    expect((await owner.get(`/api/v1/payments/ledger?karigarId=${ram}&kind=OTHER`)).body.data.total).toBe(3);
+    // A reversal still counts under the kind it undoes; the cancelled pair shows with "Show deleted".
+    expect((await owner.get(`/api/v1/payments/ledger?karigarId=${ram}&kind=OTHER`)).body.data.total).toBe(1);
+    expect((await owner.get(`/api/v1/payments/ledger?karigarId=${ram}&kind=OTHER&deleted=1`)).body.data.total).toBe(3);
   });
 
   it("needs exactly one of a built-in type or a kind, and hides kinds that are switched off", async () => {

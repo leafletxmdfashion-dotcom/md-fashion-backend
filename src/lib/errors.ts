@@ -19,6 +19,8 @@ export const ErrorCode = {
   CSRF_INVALID: "CSRF_INVALID",
   NOT_FOUND: "NOT_FOUND",
   CONFLICT: "CONFLICT",
+  /** Something built on the record stops the change; the body lists what (`blockers`). */
+  BLOCKED: "BLOCKED",
   LAST_OWNER: "LAST_OWNER",
   RATE_LIMITED: "RATE_LIMITED",
   INTERNAL_ERROR: "INTERNAL_ERROR",
@@ -26,12 +28,21 @@ export const ErrorCode = {
 
 export type ErrorCode = (typeof ErrorCode)[keyof typeof ErrorCode];
 
+/** A record that stops an edit or delete, with where to open it. */
+export interface Blocker {
+  kind: string;
+  id: string;
+  label: string;
+  href: string;
+}
+
 export class AppError extends Error {
   constructor(
     readonly status: number,
     readonly code: ErrorCode,
     message: string,
     readonly details?: Record<string, string[]>,
+    readonly blockers?: Blocker[],
   ) {
     super(message);
     this.name = "AppError";
@@ -44,7 +55,10 @@ export const errors = {
   forbidden: () => new AppError(403, ErrorCode.AUTH_FORBIDDEN, "You do not have permission to perform this action."),
   csrf: () => new AppError(403, ErrorCode.CSRF_INVALID, "Invalid or missing CSRF token."),
   notFound: (what = "Resource") => new AppError(404, ErrorCode.NOT_FOUND, `${what} not found.`),
+  badRequest: (message: string) => new AppError(400, ErrorCode.BAD_REQUEST, message),
   conflict: (message: string) => new AppError(409, ErrorCode.CONFLICT, message),
+  blocked: (message: string, blockers: Blocker[]) =>
+    new AppError(409, ErrorCode.BLOCKED, message, undefined, blockers),
   tokenInvalid: () => new AppError(400, ErrorCode.TOKEN_INVALID, "This link is invalid or has expired."),
   rateLimited: (minutes?: number) =>
     new AppError(
@@ -58,7 +72,7 @@ export const errors = {
 
 export type ErrorBody = {
   success: false;
-  error: { code: ErrorCode; message: string; details?: Record<string, string[]> };
+  error: { code: ErrorCode; message: string; details?: Record<string, string[]>; blockers?: Blocker[] };
 };
 
 function zodDetails(error: ZodError): Record<string, string[]> {
@@ -115,6 +129,7 @@ export const errorHandler: ErrorRequestHandler = (err: unknown, req, res, _next)
       code: appError.code,
       message: datesIn(appError.message, calendar),
       ...(details ? { details } : {}),
+      ...(appError.blockers ? { blockers: appError.blockers } : {}),
     },
   };
   res.status(appError.status).json(body);

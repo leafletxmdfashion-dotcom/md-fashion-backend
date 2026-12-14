@@ -19,8 +19,9 @@ export function canManageUser(actor: AuthenticatedUser, target: RoleRef): boolea
 }
 
 /**
- * Prevents privilege escalation: a non-owner can only hand out roles ranked below
- * its own whose permissions it already holds.
+ * Prevents privilege escalation: a non-owner can only hand out roles ranked at or below
+ * its own (an Administrator may add another Administrator) whose permissions it already
+ * holds. Managing that person afterwards still needs a higher rank (canManageUser).
  */
 export function canAssignRole(
   actor: AuthenticatedUser,
@@ -28,7 +29,7 @@ export function canAssignRole(
 ): boolean {
   if (!hasPermission(actor, "users.manage")) return false;
   if (isOwner(actor.role)) return true;
-  return role.rank < actor.role.rank && role.permissions.every((permission) => actor.permissions.has(permission));
+  return role.rank <= actor.role.rank && role.permissions.every((permission) => actor.permissions.has(permission));
 }
 
 /**
