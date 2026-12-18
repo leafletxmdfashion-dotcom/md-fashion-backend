@@ -7,6 +7,16 @@ import { sessionService } from "../sessions/session.service";
 import type { AuthContext, ClientMeta } from "../sessions/session.types";
 import { invitationService, type CreatedLogin, type PreparedLogin } from "../users/invitation.service";
 import { KARIGAR_COLUMNS, type KarigarInput, type KarigarListQuery } from "./karigar.schema";
+import {
+  assertNotDuplicate,
+  ELIGIBLE,
+  mirrorToOpenSeason,
+  PURPOSE_JOBS,
+  setSeasonStatus,
+  type MembershipInput,
+  type SeasonStatus,
+  type WorkPurpose,
+} from "./season-roster";
 
 export interface KarigarDto {
   id: string;
@@ -20,6 +30,8 @@ export interface KarigarDto {
   /** Lifetime earnings are payroll data: null without costing.view. */
   earned: number | null;
   active: boolean;
+  /** On the roster of the season asked for (the open one by default); null when there is no season. */
+  seasonStatus: SeasonStatus | null;
   notes: string | null;
   /** The login linked to this person, if any. */
   user: { id: string; name: string; email: string | null; phone: string | null } | null;
@@ -44,6 +56,7 @@ interface KarigarRow {
   pay_rate: number;
   earned: number;
   active: boolean;
+  season_status: SeasonStatus | null;
   notes: string | null;
   user_id: string | null;
   user_name: string | null;
@@ -55,14 +68,18 @@ interface KarigarRow {
 const SELECT = Prisma.raw(`
   k.id, k.number, k.name, k.phone, k.category, k.pay_mode, k.pay_rate::float8 AS pay_rate,
   COALESCE(e.earned, 0)::float8 AS earned, k.active, k.notes, u.id AS user_id, u.name AS user_name,
-  u.email AS user_email, u.phone AS user_phone, k.created_at`);
+  u.email AS user_email, u.phone AS user_phone, k.created_at,
+  CASE WHEN rs.id IS NULL THEN NULL ELSE COALESCE(sm.status, 'NOT_ENROLLED') END AS season_status`);
 
-const FROM = Prisma.raw(`
+/** People with their place on one season's roster: the season asked for, else the open one. */
+const from = (seasonId?: string) => Prisma.sql`
   FROM karigars k
   LEFT JOIN (SELECT karigar_id, sum(amount) AS earned FROM karigar_ledger
              WHERE type IN ('EARNING', 'EARNING_REVERSAL') GROUP BY karigar_id) e
     ON e.karigar_id = k.id
-  LEFT JOIN users u ON u.id = k.user_id`);
+  LEFT JOIN users u ON u.id = k.user_id
+  LEFT JOIN seasons rs ON ${seasonId ? Prisma.sql`rs.id = ${seasonId}::uuid` : Prisma.sql`rs.status = 'OPEN'`}
+  LEFT JOIN karigar_season_memberships sm ON sm.season_id = rs.id AND sm.karigar_id = k.id`;
 
 /** Which pay figures the caller may see. */
 export interface PayVisibility {
@@ -81,6 +98,7 @@ function toKarigar(row: KarigarRow, pay: PayVisibility): KarigarDto {
     payRate: pay.rate ? row.pay_rate : null,
     earned: pay.earned ? row.earned : null,
     active: row.active,
+    seasonStatus: row.season_status,
     notes: row.notes,
     user: row.user_id ? { id: row.user_id, name: row.user_name!, email: row.user_email, phone: row.user_phone } : null,
     createdAt: row.created_at,
@@ -88,14 +106,14 @@ function toKarigar(row: KarigarRow, pay: PayVisibility): KarigarDto {
 }
 
 async function findById(id: string, pay: PayVisibility): Promise<KarigarDto | null> {
-  const [row] = await prisma.$queryRaw<KarigarRow[]>`SELECT ${SELECT} ${FROM} WHERE k.id = ${id}::uuid`;
+  const [row] = await prisma.$queryRaw<KarigarRow[]>`SELECT ${SELECT} ${from()} WHERE k.id = ${id}::uuid`;
 
   return row ? toKarigar(row, pay) : null;
 }
 
 /** Columns to write; an absent userId leaves the link as it is. The new-login request is not a column. */
 /** Columns to write; a left-out rate or login keeps what is there (a new person gets rate 0). */
-function dataOf({ userId, login: _login, payRate, ...rest }: KarigarInput) {
+function dataOf({ userId, login: _login, confirmDistinct: _confirmed, payRate, ...rest }: KarigarInput) {
   return { ...rest, ...(payRate === undefined ? {} : { payRate }), ...(userId === undefined ? {} : { userId }) };
 }
 
@@ -164,6 +182,13 @@ export const karigarService = {
 
     if (query.search) clauses.push(Prisma.sql`k.search_text LIKE ${contains(query.search)}`);
 
+    // With no season at all, the roster is simply who is active.
+    if (query.roster) {
+      const on = Prisma.sql`(CASE WHEN rs.id IS NULL THEN k.active ELSE COALESCE(sm.status = 'ACTIVE', false) END)`;
+
+      clauses.push(query.roster === "active" ? on : Prisma.sql`NOT ${on}`);
+    }
+
     // Rates and earnings must not leak through filters or sort order either.
     if (
       (!pay.rate && (query.payRateMin ?? query.payRateMax) !== undefined) ||
@@ -181,6 +206,7 @@ export const karigarService = {
       "k.id",
     );
 
+    const FROM = from(query.seasonId);
     const [rows, [count]] = await Promise.all([
       prisma.$queryRaw<KarigarRow[]>`SELECT ${SELECT} ${FROM} ${filter} ${order} ${page(query)}`,
       prisma.$queryRaw<{ total: number }[]>`SELECT count(*)::int AS total ${FROM} ${filter}`,
@@ -189,13 +215,14 @@ export const karigarService = {
     return { karigars: rows.map((row) => toKarigar(row, pay)), total: count!.total };
   },
 
-  /** Active workers for pickers, e.g. choosing a cutting master. */
-  async options(category: string | undefined): Promise<KarigarOptionDto[]> {
-    return prisma.karigar.findMany({
-      where: category ? { active: true, category } : { active: true },
-      select: { id: true, number: true, name: true, category: true, payMode: true },
-      orderBy: [{ name: "asc" }, { number: "asc" }],
-    });
+  /** People who can be given work now, for pickers; with a purpose, only those whose job fits it. */
+  async options(category: string | undefined, purpose?: WorkPurpose, everyone = false): Promise<KarigarOptionDto[]> {
+    return prisma.$queryRaw<KarigarOptionDto[]>`
+      SELECT k.id, k.number, k.name, k.category, k.pay_mode AS "payMode" FROM karigars k
+      WHERE ${everyone ? Prisma.sql`true` : ELIGIBLE}
+        ${category ? Prisma.sql`AND k.category = ${category}` : Prisma.empty}
+        ${purpose ? Prisma.sql`AND k.category = ANY(${[...PURPOSE_JOBS[purpose]]})` : Prisma.empty}
+      ORDER BY k.name, k.number`;
   },
 
   async get(id: string, pay: PayVisibility): Promise<KarigarDto> {
@@ -214,8 +241,13 @@ export const karigarService = {
 
       // The person and their login are created together, or neither is.
       const login = prepared ? await invitationService.createInTx(tx, actor, prepared, meta) : null;
+
+      await assertNotDuplicate(tx, input.name, input.phone, input.confirmDistinct === true);
       const data = { ...dataOf(input), ...(login ? { userId: login.userId } : {}), createdById: actor.user.id };
       const { id } = await tx.karigar.create({ data, select: { id: true } });
+
+      // Added while a season is open: they join that season.
+      await mirrorToOpenSeason(tx, id, input.active, actor.user.id);
 
       await recordAudit(tx, {
         type: "KARIGAR_CREATED",
@@ -233,6 +265,33 @@ export const karigarService = {
     return { karigar: (await findById(id, pay))!, login };
   },
 
+  async setActive(actor: AuthContext, id: string, active: boolean, meta: ClientMeta, pay: PayVisibility) {
+    await transaction(async (tx) => {
+      const [person] = await tx.$queryRaw<{ active: boolean }[]>`
+        SELECT active FROM karigars WHERE id = ${id}::uuid FOR UPDATE`;
+
+      if (!person) throw errors.notFound("Karigar");
+      if (person.active === active) return;
+
+      await tx.karigar.update({ where: { id }, data: { active } });
+      await mirrorToOpenSeason(tx, id, active, actor.user.id);
+      await recordAudit(tx, {
+        type: "KARIGAR_UPDATED",
+        ...audit(actor, meta),
+        metadata: { karigarId: id, active, previousActive: person.active },
+      });
+    });
+
+    return this.get(id, pay);
+  },
+
+  /** Archive or restore in one season (see setSeasonStatus). */
+  async setMembership(actor: AuthContext, id: string, input: MembershipInput, meta: ClientMeta, pay: PayVisibility) {
+    await transaction((tx) => setSeasonStatus(tx, actor, meta, id, input));
+
+    return this.get(id, pay);
+  },
+
   async update(
     actor: AuthContext,
     id: string,
@@ -243,8 +302,8 @@ export const karigarService = {
     const prepared = await prepareLogin(actor, input);
 
     const login = await transaction(async (tx) => {
-      const [existing] = await tx.$queryRaw<{ id: string; user_id: string | null }[]>`
-        SELECT id, user_id FROM karigars WHERE id = ${id}::uuid FOR UPDATE`;
+      const [existing] = await tx.$queryRaw<{ id: string; user_id: string | null; active: boolean }[]>`
+        SELECT id, user_id, active FROM karigars WHERE id = ${id}::uuid FOR UPDATE`;
 
       if (!existing) throw errors.notFound("Karigar");
 
@@ -259,6 +318,8 @@ export const karigarService = {
         where: { id },
         data: { ...dataOf(input), ...(login ? { userId: login.userId } : {}) },
       });
+      if (input.active !== existing.active) await mirrorToOpenSeason(tx, id, input.active, actor.user.id);
+
       await recordAudit(tx, {
         type: "KARIGAR_UPDATED",
         ...audit(actor, meta),

@@ -7,12 +7,18 @@ import { actorOf, can, clientMeta } from "../../lib/request";
 import { requireAuth } from "../auth/auth.middleware";
 import { requireAnyPermission, requirePermission } from "../permissions/permission.middleware";
 import {
+  duplicateQuerySchema,
+  membershipSchema,
   karigarListQuerySchema,
   karigarOptionsQuerySchema,
   karigarSchema,
   type KarigarListQuery,
 } from "./karigar.schema";
 import { karigarService, type PayVisibility } from "./karigar.service";
+import { duplicateCandidates } from "./season-roster";
+import { prisma } from "../../db/prisma";
+
+const SEASON_STATUS_LABEL = { ACTIVE: "Active", ARCHIVED: "Archived", NOT_ENROLLED: "Not enrolled" };
 
 const idOf = (req: Request) => z.object({ id: z.uuid() }).parse(req.params).id;
 
@@ -64,6 +70,9 @@ export function karigarRoutes(): Router {
         ...(pay.earned ? [{ header: "Earned", value: (k: Person) => k.earned }] : []),
         { header: "Login", value: (k: Person) => k.user?.email ?? k.user?.phone },
         { header: "Status", value: (k: Person) => (k.active ? "Active" : "Inactive") },
+        ...(query.roster || query.seasonId
+          ? [{ header: "Season", value: (k: Person) => label(SEASON_STATUS_LABEL, k.seasonStatus) }]
+          : []),
         { header: "Notes", value: (k: Person) => k.notes },
       ],
       karigars,
@@ -76,11 +85,19 @@ export function karigarRoutes(): Router {
     "/options",
     requireAnyPermission("production.view", "karigar.view", "stitching.view", "packing.manage", "payments.view"),
     (async (req, res) => {
-      const { category } = karigarOptionsQuerySchema.parse(req.query);
+      const { category, purpose, scope } = karigarOptionsQuerySchema.parse(req.query);
+      const karigars = await karigarService.options(category, purpose, scope === "all");
 
-      res.json({ success: true, data: { karigars: await karigarService.options(category) } });
+      res.json({ success: true, data: { karigars } });
     }) satisfies RequestHandler,
   );
+
+  // Shown while adding a person, so the same worker is restored instead of entered twice.
+  router.get("/duplicate-candidates", manage, (async (req, res) => {
+    const { name, phone } = duplicateQuerySchema.parse(req.query);
+
+    res.json({ success: true, data: { candidates: await duplicateCandidates(prisma, name, phone) } });
+  }) satisfies RequestHandler);
 
   router.get("/:id", requirePermission("karigar.view"), (async (req, res) => {
     res.json({ success: true, data: { karigar: await karigarService.get(idOf(req), payOf(req)) } });
@@ -91,6 +108,20 @@ export function karigarRoutes(): Router {
 
     res.setHeader("Cache-Control", "no-store");
     res.status(201).json({ success: true, data: saved });
+  }) satisfies RequestHandler);
+
+  router.patch("/:id/status", manage, (async (req, res) => {
+    const { active } = z.strictObject({ active: z.boolean() }).parse(req.body);
+    const karigar = await karigarService.setActive(actorOf(req), idOf(req), active, clientMeta(req), payOf(req));
+
+    res.json({ success: true, data: { karigar } });
+  }) satisfies RequestHandler);
+
+  router.patch("/:id/season-membership", manage, (async (req, res) => {
+    const input = membershipSchema.parse(req.body);
+    const karigar = await karigarService.setMembership(actorOf(req), idOf(req), input, clientMeta(req), payOf(req));
+
+    res.json({ success: true, data: { karigar } });
   }) satisfies RequestHandler);
 
   router.put("/:id", manage, (async (req, res) => {

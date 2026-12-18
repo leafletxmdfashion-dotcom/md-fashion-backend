@@ -255,7 +255,7 @@ describe("items made from wastage", () => {
     });
 
     expect(issueReverse.status).toBe(409);
-    expect(issueReverse.body.error.message).toMatch(/Reverse WU-0001 on the Wastage tab/);
+    expect(issueReverse.body.error.message).toMatch(/Delete WU-0001 on the Made from wastage tab/);
     expect((await owner.send("patch", `/api/v1/production-lots/${entry.lot.id}`, { status: "CANCELLED" })).status).toBe(
       409,
     );

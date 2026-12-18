@@ -9,6 +9,7 @@ import { karigarCode } from "../../lib/labels";
 import { actorOf, calendarOf, clientMeta } from "../../lib/request";
 import { recordAudit } from "../audit/audit.service";
 import { requireAuth } from "../auth/auth.middleware";
+import { PURPOSE_JOBS, PURPOSE_OF_TEAM } from "../karigars/season-roster";
 import { requireAnyPermission, requirePermission } from "../permissions/permission.middleware";
 import type { AuthContext, ClientMeta } from "../sessions/session.types";
 
@@ -43,7 +44,6 @@ export const teamSchema = z
       .transform((value) => value || null),
     members: z
       .array(z.strictObject({ karigarId: z.uuid("Choose a karigar.") }))
-      .min(1, "Add at least one member.")
       .max(50, "Use at most 50 members."),
   })
   .superRefine((team, ctx) => {
@@ -59,6 +59,13 @@ export const teamSchema = z
   });
 
 export type TeamInput = z.infer<typeof teamSchema>;
+
+const teamCreateSchema = teamSchema.refine((team) => team.members.length > 0, {
+  path: ["members"],
+  message: "Add at least one member.",
+});
+
+const activeMember = { leftAt: null, karigar: { active: true } } satisfies Prisma.JogadiMemberWhereInput;
 
 const MEMBER_SELECT = {
   where: { leftAt: null },
@@ -122,9 +129,12 @@ type TeamRecord = NonNullable<Awaited<ReturnType<typeof findTeams>>>[number];
 
 function findTeams(filter: { activeOnly: boolean; kind: TeamKind | undefined }) {
   return prisma.jogadiTeam.findMany({
-    where: { ...(filter.activeOnly ? { active: true } : {}), ...(filter.kind ? { kind: filter.kind } : {}) },
+    where: {
+      ...(filter.activeOnly ? { active: true, members: { some: activeMember } } : {}),
+      ...(filter.kind ? { kind: filter.kind } : {}),
+    },
     orderBy: [{ active: "desc" }, { name: "asc" }],
-    include: { members: MEMBER_SELECT },
+    include: { members: filter.activeOnly ? { ...MEMBER_SELECT, where: activeMember } : MEMBER_SELECT },
   });
 }
 
@@ -171,11 +181,20 @@ async function assertNameFree(tx: Pick<typeof prisma, "$queryRaw">, name: string
   if (taken) throw duplicateName();
 }
 
-/** New members must be active karigars; current ones may stay even if since deactivated. */
-async function assertMembers(tx: Pick<typeof prisma, "karigar">, input: TeamInput, current: Set<string>) {
+/**
+ * New members must be active and in a job that fits the team's work; current ones may stay even if
+ * since deactivated (they are left out of new work until restored).
+ */
+async function assertMembers(
+  tx: Pick<typeof prisma, "karigar">,
+  input: TeamInput,
+  current: Set<string>,
+  kind: TeamKind,
+) {
+  const jobs = PURPOSE_JOBS[PURPOSE_OF_TEAM[kind]];
   const karigars = await tx.karigar.findMany({
     where: { id: { in: input.members.map((member) => member.karigarId) } },
-    select: { id: true, active: true },
+    select: { id: true, active: true, name: true, category: true },
   });
 
   const byId = new Map(karigars.map((karigar) => [karigar.id, karigar]));
@@ -185,6 +204,13 @@ async function assertMembers(tx: Pick<typeof prisma, "karigar">, input: TeamInpu
 
     if (!karigar || (!karigar.active && !current.has(member.karigarId))) {
       throw fieldError(`members.${index}.karigarId`, "Choose an active karigar.");
+    }
+
+    if (!jobs.includes(karigar.category) && !current.has(member.karigarId)) {
+      throw fieldError(
+        `members.${index}.karigarId`,
+        `${karigar.name} does not do ${kind === "PACKING" ? "packing" : "stitching"} work. Change their job first.`,
+      );
     }
   });
 }
@@ -205,7 +231,7 @@ export const teamService = {
     try {
       const id = await transaction(async (tx) => {
         await assertNameFree(tx, input.name, null);
-        await assertMembers(tx, input, new Set());
+        await assertMembers(tx, input, new Set(), kind);
 
         const team = await tx.jogadiTeam.create({
           data: {
@@ -256,7 +282,7 @@ export const teamService = {
         const currentIds = new Set(current.map((member) => member.karigarId));
         const next = new Set(input.members.map((member) => member.karigarId));
 
-        await assertMembers(tx, input, currentIds);
+        await assertMembers(tx, input, currentIds, locked.kind);
 
         const leaving = current.filter((member) => !next.has(member.karigarId));
         const joining = input.members.filter((member) => !currentIds.has(member.karigarId));
@@ -325,7 +351,7 @@ export function teamRoutes(): Router {
   }) satisfies RequestHandler);
 
   router.post("/", manage, (async (req, res) => {
-    const team = await teamService.create(actorOf(req), teamSchema.parse(req.body), clientMeta(req));
+    const team = await teamService.create(actorOf(req), teamCreateSchema.parse(req.body), clientMeta(req));
 
     res.status(201).json({ success: true, data: { team } });
   }) satisfies RequestHandler);

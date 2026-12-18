@@ -199,8 +199,8 @@ export const dashboardService = {
           (SELECT count(*)::int FROM stitching_issues WHERE rate IS NULL AND status = 'POSTED') AS issues,
           (SELECT COALESCE(sum(r.good), 0)::int FROM stitching_receipts r JOIN stitching_issues i ON i.id = r.issue_id
             WHERE i.rate IS NULL AND i.status = 'POSTED' AND r.status = 'POSTED') AS issue_pieces,
-          (SELECT count(*)::int FROM packing_entries WHERE rate IS NULL AND status = 'POSTED') AS entries,
-          (SELECT COALESCE(sum(pieces), 0)::int FROM packing_entries WHERE rate IS NULL AND status = 'POSTED') AS entry_pieces,
+          (SELECT count(*)::int FROM packing_entries WHERE rate IS NULL AND pay_mode = 'ASSIGNED' AND status = 'POSTED') AS entries,
+          (SELECT COALESCE(sum(pieces), 0)::int FROM packing_entries WHERE rate IS NULL AND pay_mode = 'ASSIGNED' AND status = 'POSTED') AS entry_pieces,
           (SELECT count(*)::int FROM fabric_inwards WHERE bill_status = 'PENDING' AND reversed_at IS NULL) AS bills,
           (SELECT min(inward_date)::text FROM fabric_inwards WHERE bill_status = 'PENDING' AND reversed_at IS NULL) AS oldest`;
 
@@ -216,7 +216,7 @@ export const dashboardService = {
   /** Good pieces received from each Jogadi (team or one karigar) in the range, busiest first. */
   jogadiOutput(range: Range) {
     return prisma.$queryRaw<{ id: string; name: string; pieces: number }[]>`
-      SELECT COALESCE(i.team_id, i.karigar_id) AS id, max(i.team_name) AS name, sum(r.good)::int AS pieces
+      SELECT COALESCE(i.team_id, i.karigar_id, i.id) AS id, max(i.team_name) AS name, sum(r.good)::int AS pieces
       FROM stitching_receipts r JOIN stitching_issues i ON i.id = r.issue_id
       WHERE ${activeAtSeason("r.reversed_at", range.seasonId)} AND r.receipt_date BETWEEN ${range.from}::date AND ${range.to}::date ${inSeason("r.season_id", range)}
       GROUP BY 1 HAVING sum(r.good) > 0 ORDER BY 3 DESC, 2 LIMIT 6`;
@@ -228,7 +228,7 @@ export const dashboardService = {
       SELECT COALESCE(e.team_id, e.packer_id) AS id, max(COALESCE(e.team_name, e.packer_name)) AS name,
              sum(e.pieces)::int AS pieces
       FROM packing_entries e
-      WHERE ${activeAtSeason("e.reversed_at", range.seasonId)} AND e.pack_date BETWEEN ${range.from}::date AND ${range.to}::date ${inSeason("e.season_id", range)}
+      WHERE e.pay_mode = 'ASSIGNED' AND ${activeAtSeason("e.reversed_at", range.seasonId)} AND e.pack_date BETWEEN ${range.from}::date AND ${range.to}::date ${inSeason("e.season_id", range)}
       GROUP BY 1 ORDER BY 3 DESC, 2 LIMIT 6`;
   },
 

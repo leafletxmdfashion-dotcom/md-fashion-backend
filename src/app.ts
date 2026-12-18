@@ -39,7 +39,7 @@ export function createApp() {
     cors({
       origin: env.clientOrigin,
       credentials: true,
-      allowedHeaders: ["Content-Type", CSRF_HEADER, "X-Request-Id"],
+      allowedHeaders: ["Content-Type", CSRF_HEADER, "X-Request-Id", "Idempotency-Key"],
       exposedHeaders: [CSRF_HEADER, "X-Request-Id"],
     }),
   );

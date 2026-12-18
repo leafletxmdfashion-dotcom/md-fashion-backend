@@ -421,7 +421,11 @@ describe("seasons", () => {
     const ended = await client.send("post", `/api/v1/seasons/${old.id}/end`, { endDate: today, payAtCut: true });
     expect(ended.status, JSON.stringify(ended.body)).toBe(200);
     expect((await start(client, { name: "Next", startDate: today })).status).toBe(201);
-    await post(client, `/api/v1/cutting-batches/${batch}/reverse`, { reason: "Correction" }, 201);
+    // A closed record is only corrected on request, in the season open today.
+    expect((await client.send("post", `/api/v1/cutting-batches/${batch}/reverse`, { reason: "Correction" })).status).toBe(409);
+    expect(
+      (await client.send("delete", `/api/v1/cutting-batches/${batch}`, { currentSeason: true, reason: "Correction" })).status,
+    ).toBe(200);
     const summary = (await client.get(`/api/v1/seasons/${old.id}/summary`)).body.data;
     expect(summary.lots.find((row: { lotId: string }) => row.lotId === lot.lotId)).toMatchObject({ cut: 84 });
     expect(summary.sections.cutting.byItem).toMatchObject([{ pieces: 84 }]);
@@ -496,7 +500,10 @@ describe("seasons", () => {
     const ended = await client.send("post", `/api/v1/seasons/${old.id}/end`, { endDate: today, payAtCut: true });
     expect(ended.status, JSON.stringify(ended.body)).toBe(200);
     expect((await start(client, { name: "Next", startDate: today })).status).toBe(201);
-    await post(client, `/api/v1/stitching/receipts/${receiptId}/reverse`, { reason: "Correction" }, 200);
+    expect((await client.send("post", `/api/v1/stitching/receipts/${receiptId}/reverse`, { reason: "Correction" })).status).toBe(409);
+    expect(
+      (await client.send("delete", `/api/v1/stitching/receipts/${receiptId}`, { currentSeason: true, reason: "Correction" })).status,
+    ).toBe(200);
     const summary = (await client.get(`/api/v1/seasons/${old.id}/summary`)).body.data;
     expect(summary.lots.find((lot: { lotId: string }) => lot.lotId === lotId)).toMatchObject({ stitched: 81 });
     expect(summary.sections.stitching).toMatchObject([{ good: 81 }]);
@@ -535,7 +542,10 @@ describe("seasons", () => {
     expect(ended.status, JSON.stringify(ended.body)).toBe(200);
     const next = await start(client, { name: "Next", startDate: today });
     expect(next.status).toBe(201);
-    await post(client, `/api/v1/packing/entries/${packed.id}/reverse`, { reason: "Correction" }, 200);
+    expect((await client.send("post", `/api/v1/packing/entries/${packed.id}/reverse`, { reason: "Correction" })).status).toBe(409);
+    expect(
+      (await client.send("delete", `/api/v1/packing/entries/${packed.id}`, { currentSeason: true, reason: "Correction" })).status,
+    ).toBe(200);
     const summary = (await client.get(`/api/v1/seasons/${old.id}/summary`)).body.data;
     expect(summary.sections.packing).toMatchObject([{ pieces: 10 }]);
     expect(summary.lots.find((lot: { lotId: string }) => lot.lotId === lotId)).toMatchObject({ packed: 10 });

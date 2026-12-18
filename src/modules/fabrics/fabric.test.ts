@@ -1,10 +1,11 @@
+import { factoryToday } from "../../lib/business-date";
 import { beforeEach, describe, expect, it } from "vitest";
 
 import { createUser, loggedInClient, resetDatabase, sql, type TestClient } from "../../test/helpers";
 
 beforeEach(resetDatabase);
 
-const today = new Date().toISOString().slice(0, 10);
+const today = factoryToday();
 
 async function setup() {
   await createUser({ email: "owner@garment.test", role: "OWNER", name: "Olivia Owner" });
@@ -150,7 +151,9 @@ describe("fabrics from purchases", () => {
     expect((await buy(viewer, { fabricName: "X", unit: "KG" })).status).toBe(403);
     expect((await staff.send("post", `/api/v1/fabrics/${fabric.id}/adjustments`, {})).status).toBe(403);
     await postInward(staff, fabric, 5, 10);
-    expect((await owner.send("post", "/api/v1/fabrics", { name: "X", unit: "KG" })).status).toBe(404);
+    // A fabric can be added on its own (to attribute wastage to), by those who manage fabrics.
+    expect((await staff.send("post", "/api/v1/fabrics", { name: "X", unit: "KG" })).status).toBe(403);
+    expect((await owner.send("post", "/api/v1/fabrics", { name: "X", unit: "KG" })).status).toBe(201);
     expect((await staff.send("put", `/api/v1/fabrics/${fabric.id}`, { name: "X", unit: "KG" })).status).toBe(403);
   });
 

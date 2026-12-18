@@ -33,7 +33,7 @@ describe("errorHandler", () => {
 
 describe("blocked", () => {
   it("sends blockers with a 409 BLOCKED error", () => {
-    const blocker = { kind: "cuttingBatch", id: "1", label: "CUT-1 · L-1", href: "/cutting/1" };
+    const blocker = { kind: "cutting-batch", id: "1", label: "CUT-1 · L-1", href: "/cutting/1" };
     const { status, body } = handle(errors.blocked("Cutting used this fabric.", [blocker]));
 
     expect(status).toBe(409);

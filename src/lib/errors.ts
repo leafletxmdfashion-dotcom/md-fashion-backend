@@ -23,6 +23,8 @@ export const ErrorCode = {
   SEASON_NOT_OPEN: "SEASON_NOT_OPEN",
   /** Something built on the record stops the change; the body lists what (`blockers`). */
   BLOCKED: "BLOCKED",
+  /** Someone with this exact name or phone is already on file; resend with `confirmDistinct` if they differ. */
+  DUPLICATE_PERSON: "DUPLICATE_PERSON",
   LAST_OWNER: "LAST_OWNER",
   RATE_LIMITED: "RATE_LIMITED",
   INTERNAL_ERROR: "INTERNAL_ERROR",
@@ -59,8 +61,7 @@ export const errors = {
   notFound: (what = "Resource") => new AppError(404, ErrorCode.NOT_FOUND, `${what} not found.`),
   badRequest: (message: string) => new AppError(400, ErrorCode.BAD_REQUEST, message),
   conflict: (message: string) => new AppError(409, ErrorCode.CONFLICT, message),
-  blocked: (message: string, blockers: Blocker[]) =>
-    new AppError(409, ErrorCode.BLOCKED, message, undefined, blockers),
+  blocked: (message: string, blockers: Blocker[]) => new AppError(409, ErrorCode.BLOCKED, message, undefined, blockers),
   tokenInvalid: () => new AppError(400, ErrorCode.TOKEN_INVALID, "This link is invalid or has expired."),
   rateLimited: (minutes?: number) =>
     new AppError(
@@ -109,7 +110,11 @@ export const errorHandler: ErrorRequestHandler = (err: unknown, req, res, _next)
     // A season trigger refused a date (see migration 20261126000000_seasons): say why, plainly.
     // With no season open at all, a code of its own lets the web app offer to start one.
     const reason = seasonLock(err)!;
-    appError = new AppError(409, reason.startsWith(NO_OPEN_SEASON) ? ErrorCode.SEASON_NOT_OPEN : ErrorCode.CONFLICT, reason);
+    appError = new AppError(
+      409,
+      reason.startsWith(NO_OPEN_SEASON) ? ErrorCode.SEASON_NOT_OPEN : ErrorCode.CONFLICT,
+      reason,
+    );
   } else if (isConcurrencyConflict(err)) {
     // Postgres aborted one of two transactions racing for the same rows; the data is intact.
     req.log.warn({ err }, "concurrent update conflict");

@@ -7,7 +7,12 @@ import { AppError, ErrorCode, errors } from "../../lib/errors";
 import { articleService } from "../articles/article.service";
 import { recordAudit } from "../audit/audit.service";
 import { completionOf } from "../costing/costing";
+import { lockEligibleWorker } from "../karigars/season-roster";
 import { postSeasonLabour } from "../seasons/season-pay";
+import { canCorrect } from "../../lib/can-correct";
+import { seasonEnded, type RecordRef, type RemoveContext } from "../corrections/registry";
+import { describeSource, reuseCode, reusesOfBatch, type WastageSourceDto } from "../wastage/source-ref";
+import { issueNumber } from "../stitching/stitching.service";
 import type { AuthContext, ClientMeta } from "../sessions/session.types";
 import {
   CALCULATION_VERSION,
@@ -139,9 +144,7 @@ async function assertMaster(tx: Tx, masterId: string | null, required: boolean):
     return;
   }
 
-  const master = await tx.karigar.findUnique({ where: { id: masterId }, select: { active: true } });
-
-  if (!master?.active) throw fieldError("cuttingMasterId", "Choose an active cutting master.");
+  await lockEligibleWorker(tx, "CUTTING", masterId, "cuttingMasterId", "Choose an active cutting master.");
 }
 
 /** "kg" or "m": cutting quantities are in the fabric's own unit. */
@@ -310,6 +313,17 @@ function serializeResult(result: BatchResult) {
   };
 }
 
+/** Refuses to take a cutting's offcuts away while something made from them still stands. */
+async function assertWastageUnused(tx: Tx, batch: { id: string; number: number }) {
+  const [reuse] = await reusesOfBatch(tx, batch.id);
+
+  if (reuse) {
+    throw errors.conflict(
+      `Wastage of ${cutNumber(batch.number)} was made into ${reuseCode(reuse)} (${reuse.lot_number}). Delete or reverse that first.`,
+    );
+  }
+}
+
 function toBatchDto(batch: BatchRecord, showCost: boolean) {
   const posted = batch.finalizedAt !== null;
 
@@ -317,6 +331,14 @@ function toBatchDto(batch: BatchRecord, showCost: boolean) {
     id: batch.id,
     number: batch.number,
     status: batch.status,
+    // Edited by replacement: the same number, a new id. Old revisions point at what replaced them.
+    revision: batch.revision,
+    replacesId: batch.replacesId,
+    replacedById: batch.replacedBy?.id ?? null,
+    /** STOCK: cut from store fabric. WASTAGE: counted pieces cut from an offcut; no fabric, no fabric cost. */
+    origin: batch.origin as "STOCK" | "WASTAGE",
+    /** The offcut or fabric a WASTAGE cutting was made from: filled in by batchDto. */
+    wastageSource: null as WastageSourceDto | null,
     cuttingDate: batch.cuttingDate.toISOString().slice(0, 10),
     notes: batch.notes,
     lot: {
@@ -411,7 +433,13 @@ async function batchDto(id: string, showCost: boolean): Promise<BatchDto> {
 
   if (!batch) throw errors.notFound("Cutting batch");
 
-  return toBatchDto(batch, showCost);
+  return {
+    ...toBatchDto(batch, showCost),
+    wastageSource:
+      batch.origin === "WASTAGE"
+        ? await describeSource(prisma, { movementId: batch.wastageMovementId, fabricId: batch.wastageFabricId })
+        : null,
+  };
 }
 
 /** Creates a draft batch under a lot and writes its marker, sizes, colours and Thaan. */
@@ -467,7 +495,7 @@ async function lotDetail(id: string, showCost: boolean) {
   if (!lot) throw errors.notFound("Production lot");
 
   const [batches, outputs, [held], history, costs] = await Promise.all([
-    listBatches({ lotId: id, page: 1, pageSize: 100, dir: "desc", sort: "number" }),
+    listBatches({ lotId: id, deleted: false, page: 1, pageSize: 100, dir: "desc", sort: "number" }),
     prisma.$queryRaw<{ colour: string; size: string; planned: number; accepted: number; available: number }[]>`
       SELECT o.colour_name AS colour, o.size_label AS size, sum(o.planned_quantity)::int AS planned,
              sum(o.accepted_quantity)::int AS accepted,
@@ -754,7 +782,7 @@ async function applyDraft(
   draft: CuttingDraft,
   meta: ClientMeta,
 ): Promise<BatchRecord> {
-  if (batch.status === "FINALIZED" || batch.status === "REVERSED") {
+  if (batch.status !== "DRAFT" && batch.status !== "ISSUED") {
     throw errors.conflict(`${cutNumber(batch.number)} is ${batch.status.toLowerCase()}; it can no longer be edited.`);
   }
 
@@ -793,7 +821,7 @@ async function issueLocked(
 ): Promise<void> {
   const id = batch.id;
 
-  if (batch.status === "FINALIZED" || batch.status === "REVERSED") {
+  if (batch.status !== "DRAFT" && batch.status !== "ISSUED") {
     throw errors.conflict(`${cutNumber(batch.number)} is already ${batch.status.toLowerCase()}.`);
   }
 
@@ -823,7 +851,7 @@ async function finalizeLocked(
 ): Promise<void> {
   const id = batch.id;
 
-  if (batch.status === "FINALIZED" || batch.status === "REVERSED") {
+  if (batch.status !== "DRAFT" && batch.status !== "ISSUED") {
     throw errors.conflict(`${cutNumber(batch.number)} is already ${batch.status.toLowerCase()}.`);
   }
 
@@ -1067,25 +1095,31 @@ export const cuttingService = {
   /** Saves the editable state of an open batch (draft or issued). */
   async save(actor: AuthContext, id: string, draft: CuttingDraft, meta: ClientMeta, showCost: boolean) {
     // The batch as saved, read inside the transaction: no extra query after it.
-    const saved = await transaction(async (tx) => applyDraft(tx, actor, await lockBatch(tx, id), draft, meta));
+    const saved = await transaction(async (tx) => {
+      // Before any row: season start/end waits for this, and this for them.
+      await tx.$executeRaw`SELECT pg_advisory_xact_lock_shared(hashtext('seasons'))`;
+
+      const locked = await lockBatch(tx, id);
+
+      // An open cutting is saved as it is; a finalized one is corrected (see editFinalized).
+      if (locked.batch.status !== "FINALIZED") return applyDraft(tx, actor, locked, draft, meta);
+
+      return (await loadBatch(tx, await editFinalized(tx, actor, locked, draft, meta)))!;
+    });
 
     return toBatchDto(saved, showCost);
   },
 
-  async remove(actor: AuthContext, id: string, meta: ClientMeta): Promise<void> {
+  /** Deletes a draft: it stays on record as deleted, and nothing was posted for it. */
+  async remove(actor: AuthContext, id: string, reason: string | null, meta: ClientMeta): Promise<void> {
     await transaction(async (tx) => {
-      const { lot, batch } = await lockBatch(tx, id);
+      const { batch } = await lockBatch(tx, id);
 
       if (batch.status !== "DRAFT") {
-        throw errors.conflict(`${cutNumber(batch.number)} has fabric issued, so it cannot be deleted.`);
+        throw errors.conflict(`${cutNumber(batch.number)} is no longer a draft. Reload and try again.`);
       }
 
-      await tx.cuttingBatch.delete({ where: { id } });
-      await recordAudit(tx, {
-        type: "CUTTING_DRAFT_DELETED",
-        ...audit(actor, meta),
-        metadata: { batchId: id, lotId: lot.id },
-      });
+      await removeBatch(tx, actor, id, reason ?? "Draft deleted", { chainId: null, meta });
     });
   },
 
@@ -1159,142 +1193,13 @@ export const cuttingService = {
    */
   async reverse(actor: AuthContext, id: string, reason: string, meta: ClientMeta, showCost: boolean) {
     await transaction(async (tx) => {
-      const { lot, batch } = await lockBatch(tx, id);
+      const { batch } = await lockBatch(tx, id);
 
-      if (batch.status === "REVERSED") throw errors.conflict(`${cutNumber(batch.number)} has already been reversed.`);
-
-      if (batch.status !== "FINALIZED") throw errors.conflict("Only finalized cutting can be reversed.");
-
-      if (lot.status === "COMPLETED") throw errors.conflict(`${lot.lot_number} is completed. Reopen it first.`);
-
-      if (batch.outputs.some((output) => output.availableForStitching < output.acceptedQuantity)) {
-        throw errors.conflict(
-          `Cut pieces of ${cutNumber(batch.number)} have already gone to stitching. Return them from stitching first.`,
-        );
+      if (batch.status === "DRAFT" || batch.status === "ISSUED") {
+        throw errors.conflict("Only finalized cutting can be reversed.");
       }
 
-      const date = today();
-      const reference = `${cutNumber(batch.number)} · ${lot.lot_number}`;
-
-      const postings = await tx.cuttingMovement.findMany({
-        where: { batchId: id, reversalOfId: null, type: { in: ["CONSUME", "WASTAGE"] } },
-        orderBy: { seq: "asc" },
-      });
-
-      const returns = batch.colours.flatMap((colour) =>
-        colour.rolls.flatMap((roll) => {
-          // Finalize stored every return, so it is never null here.
-          const held = roll.issuedKg.minus(roll.returnedKg ?? 0);
-
-          return held.gt(0) ? [{ colour, roll, held }] : [];
-        }),
-      );
-
-      // Bulk: reversal rows first (they point at what they undo), then everything back to the store.
-      await tx.cuttingMovement.createMany({
-        data: [
-          ...postings.map((posting) => ({
-            batchId: id,
-            lotId: lot.id,
-            fabricId: posting.fabricId,
-            rollId: posting.rollId,
-            colour: posting.colour,
-            thaan: posting.thaan,
-            movementDate: date,
-            type: posting.type,
-            fromState: posting.toState,
-            toState: posting.fromState,
-            quantity: posting.quantity,
-            unit: posting.unit,
-            reversalOfId: posting.id,
-            reason,
-            createdById: actor.user.id,
-          })),
-          ...returns.map(({ colour, roll, held }) => ({
-            batchId: id,
-            lotId: lot.id,
-            fabricId: lot.fabric_id,
-            rollId: roll.id,
-            colour: colour.name,
-            thaan: roll.thaan,
-            movementDate: date,
-            type: "RETURN",
-            fromState: "CUTTING",
-            toState: "STORE",
-            quantity: held,
-            unit: batchFabric(batch).unit,
-            reason,
-            createdById: actor.user.id,
-          })),
-        ],
-      });
-
-      if (returns.length > 0) {
-        await tx.fabricMovement.createMany({
-          data: returns.map(({ colour, roll, held }) => ({
-            fabricId: lot.fabric_id,
-            movementDate: date,
-            type: "CUTTING_RETURN",
-            qtyIn: held,
-            reason: `Cutting ${reference} reversed · ${colour.name} · Thaan ${roll.thaan}: ${reason}`.slice(0, 500),
-            cuttingBatchId: id,
-            createdById: actor.user.id,
-          })),
-        });
-      }
-
-      await tx.cuttingRoll.updateMany({ where: { batchId: id }, data: { status: "REVERSED" } });
-
-      // Live costs only: a cost already re-priced (after a fabric bill) has its reversal and its replacement.
-      const costs = await tx.lotCost.findMany({ where: { batchId: id, reversalOfId: null, reversedBy: { is: null } } });
-
-      await tx.lotCost.createMany({
-        data: costs.map((cost) => ({
-          lotId: cost.lotId,
-          batchId: id,
-          sourceId: id,
-          kind: cost.kind,
-          entryDate: date,
-          quantity: cost.quantity.negated(),
-          rate: cost.rate,
-          amount: cost.amount.negated(),
-          reversalOfId: cost.id,
-          createdById: actor.user.id,
-        })),
-      });
-
-      const earning = await tx.karigarLedgerEntry.findFirst({
-        where: { sourceType: "CUTTING", sourceId: id, type: "EARNING" },
-      });
-
-      if (earning) {
-        await tx.karigarLedgerEntry.create({
-          data: {
-            karigarId: earning.karigarId,
-            entryDate: date,
-            type: "EARNING_REVERSAL",
-            payMode: earning.payMode,
-            quantity: earning.quantity.negated(),
-            rate: earning.rate,
-            amount: earning.amount.negated(),
-            sourceType: "CUTTING",
-            sourceId: id,
-            description: `Reversed: ${earning.description}`,
-            createdById: actor.user.id,
-          },
-        });
-      }
-
-      await tx.cuttingOutput.updateMany({ where: { batchId: id }, data: { availableForStitching: 0 } });
-      await tx.cuttingBatch.update({
-        where: { id },
-        data: { status: "REVERSED", reversedById: actor.user.id, reversedAt: new Date(), reversalReason: reason },
-      });
-      await recordAudit(tx, {
-        type: "CUTTING_REVERSED",
-        ...audit(actor, meta),
-        metadata: { batchId: id, lotId: lot.id, reason },
-      });
+      await removeBatch(tx, actor, id, reason, { chainId: null, meta });
     });
 
     return batchDto(id, showCost);
@@ -1423,4 +1328,393 @@ async function repriceBatch(tx: Tx, actor: AuthContext, batch: { id: string; lot
       data: { costProvisional: false, fabricCost: toDecimal(consumed + wastage, 2) },
     });
   }
+}
+
+/**
+ * Takes back everything a cutting posted, inside the caller's transaction: consumed and wasted fabric
+ * returns to cutting and, with everything still held there, to the store; live costs and the cutting
+ * master's earning get linked reversals; its pieces stop being available. Rows are only ever added.
+ * `date` is the business day the reversal rows carry (today for a delete, the cutting's own day for
+ * an edit, so that day's totals show the corrected figures).
+ */
+async function unpost(
+  tx: Tx,
+  actor: AuthContext,
+  { lot, batch }: { lot: LockedLot; batch: BatchRecord },
+  reason: string,
+  date: Date,
+): Promise<void> {
+  const id = batch.id;
+  const reference = `${cutNumber(batch.number)} · ${lot.lot_number}`;
+
+  const postings = await tx.cuttingMovement.findMany({
+    where: { batchId: id, reversalOfId: null, type: { in: ["CONSUME", "WASTAGE"] } },
+    orderBy: { seq: "asc" },
+  });
+
+  const returns = batch.colours.flatMap((colour) =>
+    colour.rolls.flatMap((roll) => {
+      if (roll.status === "DRAFT" || roll.status === "REVERSED") return [];
+
+      // A finalized Thaan stored its return; one only issued is still whole in cutting.
+      const held = roll.status === "FINALIZED" ? roll.issuedKg.minus(roll.returnedKg ?? 0) : roll.issuedKg;
+
+      return held.gt(0) ? [{ colour, roll, held }] : [];
+    }),
+  );
+
+  // Bulk: reversal rows first (they point at what they undo), then everything back to the store.
+  await tx.cuttingMovement.createMany({
+    data: [
+      ...postings.map((posting) => ({
+        batchId: id,
+        lotId: lot.id,
+        fabricId: posting.fabricId,
+        rollId: posting.rollId,
+        colour: posting.colour,
+        thaan: posting.thaan,
+        movementDate: date,
+        type: posting.type,
+        fromState: posting.toState,
+        toState: posting.fromState,
+        quantity: posting.quantity,
+        unit: posting.unit,
+        reversalOfId: posting.id,
+        reason,
+        createdById: actor.user.id,
+      })),
+      ...returns.map(({ colour, roll, held }) => ({
+        batchId: id,
+        lotId: lot.id,
+        fabricId: lot.fabric_id,
+        rollId: roll.id,
+        colour: colour.name,
+        thaan: roll.thaan,
+        movementDate: date,
+        type: "RETURN",
+        fromState: "CUTTING",
+        toState: "STORE",
+        quantity: held,
+        unit: batchFabric(batch).unit,
+        reason,
+        createdById: actor.user.id,
+      })),
+    ],
+  });
+
+  if (returns.length > 0) {
+    await tx.fabricMovement.createMany({
+      data: returns.map(({ colour, roll, held }) => ({
+        fabricId: lot.fabric_id,
+        movementDate: date,
+        type: "CUTTING_RETURN",
+        qtyIn: held,
+        reason: `Cutting ${reference} reversed · ${colour.name} · Thaan ${roll.thaan}: ${reason}`.slice(0, 500),
+        cuttingBatchId: id,
+        createdById: actor.user.id,
+      })),
+    });
+  }
+
+  // A Thaan issued but never finalized went back whole.
+  for (const colour of batch.colours) {
+    for (const roll of colour.rolls) {
+      if (roll.status !== "ISSUED") continue;
+
+      await tx.cuttingRoll.update({
+        where: { id: roll.id },
+        data: { status: "REVERSED", returnedKg: roll.issuedKg, consumedKg: 0, wastageKg: 0, confirmedPala: 0 },
+      });
+    }
+  }
+
+  await tx.cuttingRoll.updateMany({ where: { batchId: id, status: "FINALIZED" }, data: { status: "REVERSED" } });
+
+  // Live costs only: a cost already re-priced (after a fabric bill) has its reversal and its replacement.
+  const costs = await tx.lotCost.findMany({ where: { batchId: id, reversalOfId: null, reversedBy: { is: null } } });
+
+  await tx.lotCost.createMany({
+    data: costs.map((cost) => ({
+      lotId: cost.lotId,
+      batchId: id,
+      sourceId: id,
+      kind: cost.kind,
+      entryDate: date,
+      quantity: cost.quantity.negated(),
+      rate: cost.rate,
+      amount: cost.amount.negated(),
+      reversalOfId: cost.id,
+      createdById: actor.user.id,
+    })),
+  });
+
+  const earning = await tx.karigarLedgerEntry.findFirst({
+    where: { sourceType: "CUTTING", sourceId: id, type: "EARNING" },
+  });
+
+  if (earning) {
+    await tx.karigarLedgerEntry.create({
+      data: {
+        karigarId: earning.karigarId,
+        entryDate: date,
+        type: "EARNING_REVERSAL",
+        payMode: earning.payMode,
+        quantity: earning.quantity.negated(),
+        rate: earning.rate,
+        amount: earning.amount.negated(),
+        sourceType: "CUTTING",
+        sourceId: id,
+        description: `Reversed: ${earning.description}`,
+        createdById: actor.user.id,
+      },
+    });
+  }
+
+  await tx.cuttingOutput.updateMany({ where: { batchId: id }, data: { availableForStitching: 0 } });
+}
+
+/**
+ * Deletes a cutting inside the caller's transaction and keeps it on record. A draft only becomes a
+ * tombstone; an issued one also sends its fabric back to the store; a finalized one has its fabric,
+ * cost and cutting pay reversed and its pieces withdrawn (refused once any went on to stitching).
+ */
+export async function removeBatch(
+  tx: Tx,
+  actor: AuthContext,
+  id: string,
+  reason: string,
+  ctx: RemoveContext,
+): Promise<void> {
+  const { meta } = ctx;
+
+  // The legacy Reverse routes land here too: a closed record is only ever corrected on request.
+  if (!ctx.seasonCorrection) {
+    const ended = await seasonEnded(tx, "cutting_batches", id);
+
+    if (ended) throw errors.conflict(ended);
+  }
+  const { lot, batch } = await lockBatch(tx, id);
+
+  if (batch.status === "REVERSED") throw errors.conflict(`${cutNumber(batch.number)} has already been reversed.`);
+
+  if (batch.status === "DELETED") throw errors.conflict(`${cutNumber(batch.number)} has already been deleted.`);
+
+  if (lot.status === "COMPLETED") throw errors.conflict(`${lot.lot_number} is completed. Reopen it first.`);
+
+  await assertWastageUnused(tx, batch);
+
+  if (batch.outputs.some((output) => output.availableForStitching < output.acceptedQuantity)) {
+    throw errors.conflict(
+      `Cut pieces of ${cutNumber(batch.number)} have already gone to stitching. Return them from stitching first.`,
+    );
+  }
+
+  if (batch.status !== "DRAFT") await unpost(tx, actor, { lot, batch }, reason, today());
+
+  await tx.cuttingBatch.update({
+    where: { id },
+    data: {
+      status: batch.status === "FINALIZED" ? "REVERSED" : "DELETED",
+      reversedById: actor.user.id,
+      reversedAt: new Date(),
+      reversalReason: reason,
+    },
+  });
+  await recordAudit(tx, {
+    type: batch.status === "DRAFT" ? "CUTTING_DRAFT_DELETED" : "CUTTING_REVERSED",
+    ...audit(actor, meta),
+    metadata: { batchId: id, lotId: lot.id, reason, chainId: ctx.chainId },
+  });
+}
+
+/** A form row as a new row: the corrected cutting gets its own colours and Thaan. */
+function asNew<T extends { id?: unknown }>(row: T): Omit<T, "id"> {
+  const copy = { ...row };
+
+  delete copy.id;
+
+  return copy;
+}
+
+/** Stitching issues that drew pieces from these cut outputs (by the recorded source, else by size). */
+async function issuesUsing(tx: Tx, lot: LockedLot, outputIds: string[]): Promise<RecordRef[]> {
+  const rows = await tx.$queryRaw<{ id: string; number: number; team_name: string; created_at: Date }[]>`
+    SELECT i.id, i.number, i.team_name, i.created_at
+    FROM stitching_issues i
+    WHERE i.lot_id = ${lot.id}::uuid AND i.status = 'POSTED' AND (
+      EXISTS (SELECT 1 FROM stitching_issue_allocations a JOIN stitching_issue_lines sl ON sl.id = a.issue_line_id
+              WHERE sl.issue_id = i.id AND a.cutting_output_id = ANY(${outputIds}::uuid[]))
+      OR (NOT EXISTS (SELECT 1 FROM stitching_issue_allocations a JOIN stitching_issue_lines sl ON sl.id = a.issue_line_id
+                      WHERE sl.issue_id = i.id)
+          AND EXISTS (SELECT 1 FROM stitching_issue_lines sl
+                      JOIN cutting_outputs o ON o.id = ANY(${outputIds}::uuid[]) AND o.size_label = sl.size_label
+                        AND (sl.colour = '' OR o.colour_name = sl.colour)
+                      WHERE sl.issue_id = i.id)))
+    ORDER BY i.number`;
+
+  return rows.map((row) => ({
+    kind: "stitching-issue",
+    id: row.id,
+    number: issueNumber(row.number),
+    label: `Issue ${issueNumber(row.number)} · ${lot.lot_number} · ${row.team_name}`,
+    href: `/stitching?issue=${row.id}`,
+    postedAt: row.created_at,
+  }));
+}
+
+/**
+ * Corrects a finalized cutting. Notes alone change in place. Anything else replaces it: the old
+ * posting is cancelled on the cutting's own day and the corrected cutting is posted as the next
+ * revision under the same number, at the fabric's current rate. Pieces stitching already holds stay
+ * with it, moved onto the corrected outputs; a change that leaves any colour and size short of what
+ * stitching holds is refused, naming the size and the issues. Returns the current batch id.
+ */
+async function editFinalized(
+  tx: Tx,
+  actor: AuthContext,
+  { lot, batch }: { lot: LockedLot; batch: BatchRecord },
+  draft: CuttingDraft,
+  meta: ClientMeta,
+): Promise<string> {
+  const id = batch.id;
+  const number = cutNumber(batch.number);
+
+  if (!canCorrect(actor, "cutting.reverse", { createdById: batch.createdById })) throw errors.forbidden();
+
+  if (lot.status === "COMPLETED") throw errors.conflict(`${lot.lot_number} is completed. Reopen it first.`);
+
+  if (batch.origin === "WASTAGE") {
+    throw errors.conflict(`${number} was cut from wastage. To change it, delete it and cut it again.`);
+  }
+
+  const ended = await seasonEnded(tx, "cutting_batches", id);
+
+  if (ended) throw errors.conflict(ended);
+
+  // SAFETY: fabrics.unit has a CHECK constraint allowing only KG and METER.
+  const inputs = draftInputsOf(draft, batchFabric(batch).unit as QtyUnit);
+  const result = calculateBatch(inputs.marker, inputs.colours);
+
+  if (result.issues.length > 0) throw validationError(result.issues);
+
+  const stored = calcInputsOf(batch);
+  const before = calculateBatch(stored.marker, stored.colours);
+  const storedRolls = batch.colours.map((colour) => colour.rolls);
+  const sameRows = draft.colours.every((colour, colourIndex) =>
+    colour.rolls.every((roll, rollIndex) => {
+      const was = storedRolls[colourIndex]?.[rollIndex];
+
+      return was && roll.thaan === was.thaan && roll.note === was.note;
+    }),
+  );
+  const sameWork =
+    sameRows &&
+    draft.cuttingMasterId === batch.cuttingMasterId &&
+    draft.cuttingDate === batch.cuttingDate.toISOString().slice(0, 10) &&
+    JSON.stringify(serializeResult(result)) === JSON.stringify(serializeResult(before));
+
+  // A new version gets new offcuts: anything made from the old ones would lose its source.
+  if (!sameWork) await assertWastageUnused(tx, batch);
+
+  if (sameWork) {
+    if (draft.notes !== batch.notes) {
+      await tx.cuttingBatch.update({ where: { id }, data: { notes: draft.notes } });
+      await recordAudit(tx, {
+        type: "CUTTING_EDITED",
+        ...audit(actor, meta),
+        metadata: { batchId: id, lotId: lot.id, before: { notes: batch.notes }, after: { notes: draft.notes } },
+      });
+    }
+
+    return id;
+  }
+
+  // What stitching already took, per cut output: the corrected cutting must still cover each.
+  const taken = batch.outputs
+    .filter((output) => output.acceptedQuantity > output.availableForStitching)
+    .map((output) => ({ ...output, taken: output.acceptedQuantity - output.availableForStitching }));
+  const next = new Map(
+    result.colours.flatMap((colour) =>
+      colour.sizes.map((size) => [`${colour.name}|${size.label}`, size.accepted] as const),
+    ),
+  );
+  const left = (output: { colourName: string; sizeLabel: string }) =>
+    next.get(`${output.colourName}|${output.sizeLabel}`) ?? 0;
+  const short = taken.filter((output) => left(output) < output.taken);
+
+  if (short.length > 0) {
+    const what = short
+      .map((output) => `${output.colourName} ${output.sizeLabel} (${output.taken} in stitching, ${left(output)} after this change)`)
+      .join(", ");
+
+    throw errors.blocked(
+      `Stitching already holds more than this change leaves: ${what}. Change or delete those issues first.`,
+      await issuesUsing(
+        tx,
+        lot,
+        short.map((output) => output.id),
+      ),
+    );
+  }
+
+  const revision = batch.revision + 1;
+  const reason = `Edited (${number} revision ${revision})`;
+
+  await unpost(tx, actor, { lot, batch }, reason, batch.cuttingDate);
+  await tx.cuttingBatch.update({
+    where: { id },
+    data: { status: "REVERSED", reversedById: actor.user.id, reversedAt: new Date(), reversalReason: reason },
+  });
+
+  await assertMaster(tx, draft.cuttingMasterId, true);
+
+  const fresh = await tx.cuttingBatch.create({
+    // The person who entered the cutting stays its author: "Fix own entries" keeps working for them.
+    data: {
+      lotId: lot.id,
+      number: batch.number,
+      revision,
+      replacesId: id,
+      createdById: batch.createdById,
+      ...batchFields(draft),
+    },
+    select: { id: true },
+  });
+
+  await writeDraft(tx, null, fresh.id, {
+    ...draft,
+    colours: draft.colours.map((colour) => ({ ...asNew(colour), rolls: colour.rolls.map(asNew) })),
+  });
+  await saveDefaultsIf(tx, draft, lot.article_id);
+  await finalizeLocked(tx, actor, lot, (await loadBatch(tx, fresh.id))!, meta);
+
+  // Stitching keeps its pieces: they now come from the corrected outputs.
+  for (const output of taken) {
+    const [moved] = await tx.$queryRaw<{ id: string }[]>`
+      UPDATE cutting_outputs SET available_for_stitching = accepted_quantity - ${output.taken}::int
+      WHERE batch_id = ${fresh.id}::uuid AND colour_name = ${output.colourName} AND size_label = ${output.sizeLabel}
+      RETURNING id`;
+
+    await tx.$executeRaw`
+      UPDATE stitching_issue_allocations SET cutting_output_id = ${moved!.id}::uuid
+      WHERE cutting_output_id = ${output.id}::uuid`;
+  }
+
+  await recordAudit(tx, {
+    type: "CUTTING_EDITED",
+    ...audit(actor, meta),
+    metadata: {
+      batchId: fresh.id,
+      replacesId: id,
+      lotId: lot.id,
+      before: {
+        date: batch.cuttingDate.toISOString().slice(0, 10),
+        pieces: batch.totalAcceptedPieces,
+        issuedKg: dec(batch.totalIssuedKg),
+      },
+      after: { date: draft.cuttingDate, pieces: result.totals.acceptedPieces, issuedKg: kg(result.totals.issuedKg) },
+    },
+  });
+
+  return fresh.id;
 }

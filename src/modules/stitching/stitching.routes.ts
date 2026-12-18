@@ -1,6 +1,11 @@
 import { Router, type Request, type RequestHandler } from "express";
 import { z } from "zod";
 
+import { idempotencyKey } from "../../lib/idempotency";
+import { correctionService, deleteSchema } from "../corrections/corrections";
+import { registerCorrection } from "../corrections/registry";
+import { issueCorrection, receiptCorrection } from "./stitching.corrections";
+
 import { label, REWORK_STATUS_LABEL } from "../../lib/labels";
 import { allRows, day, docNumber, sendCsv } from "../../lib/csv-export";
 import { actorOf, can, clientMeta } from "../../lib/request";
@@ -8,6 +13,7 @@ import { requireAuth } from "../auth/auth.middleware";
 import { requirePermission } from "../permissions/permission.middleware";
 import {
   idParamsSchema,
+  issueEditSchema,
   issueListQuerySchema,
   issueSchema,
   lotSearchSchema,
@@ -32,6 +38,9 @@ const showMoney = (req: Request) => can(req, "costing.view");
 
 export function stitchingRoutes(): Router {
   const router = Router();
+
+  registerCorrection(issueCorrection);
+  registerCorrection(receiptCorrection);
 
   router.use(requireAuth);
 
@@ -96,7 +105,12 @@ export function stitchingRoutes(): Router {
   }) satisfies RequestHandler);
 
   router.post("/issues", requirePermission("stitching.issue"), (async (req, res) => {
-    const issues = await stitchingService.issue(actorOf(req), issueSchema.parse(req.body), clientMeta(req));
+    const issues = await stitchingService.issue(
+      actorOf(req),
+      issueSchema.parse(req.body),
+      clientMeta(req),
+      idempotencyKey(req),
+    );
 
     res.status(201).json({ success: true, data: { issues } });
   }) satisfies RequestHandler);
@@ -116,6 +130,44 @@ export function stitchingRoutes(): Router {
     res.json({ success: true, data: { issue } });
   }) satisfies RequestHandler);
 
+  // Delete: stitching.reverse, or "Fix own entries" by the person who entered it (checked inside).
+  // Refused with the entries to deal with first when receipts (or packing) are built on it.
+  router.delete("/issues/:id", (async (req, res) => {
+    const { reason, currentSeason } = deleteSchema.parse(req.body ?? {});
+    const deleted = await correctionService.remove(actorOf(req), "stitching-issue", idOf(req), reason, clientMeta(req), {
+      currentSeason,
+    });
+
+    res.json({ success: true, data: { deleted } });
+  }) satisfies RequestHandler);
+
+  router.delete("/receipts/:id", (async (req, res) => {
+    const { reason, currentSeason } = deleteSchema.parse(req.body ?? {});
+    const deleted = await correctionService.remove(
+      actorOf(req),
+      "stitching-receipt",
+      idOf(req),
+      reason,
+      clientMeta(req),
+      { currentSeason },
+    );
+
+    res.json({ success: true, data: { deleted } });
+  }) satisfies RequestHandler);
+
+  // Who may edit is decided per entry (Edit & delete, or your own issue with Fix own entries).
+  router.patch("/issues/:id", (async (req, res) => {
+    const issue = await stitchingService.editIssue(actorOf(req), idOf(req), issueEditSchema.parse(req.body), clientMeta(req));
+
+    res.json({ success: true, data: { issue } });
+  }) satisfies RequestHandler);
+
+  router.patch("/receipts/:id", (async (req, res) => {
+    const issue = await stitchingService.editReceipt(actorOf(req), idOf(req), receiptSchema.parse(req.body), clientMeta(req));
+
+    res.json({ success: true, data: { issue } });
+  }) satisfies RequestHandler);
+
   router.post("/issues/:id/reverse", requirePermission("stitching.reverse"), (async (req, res) => {
     const { reason } = reverseSchema.parse(req.body);
 
@@ -131,6 +183,7 @@ export function stitchingRoutes(): Router {
       idOf(req),
       receiptSchema.parse(req.body),
       clientMeta(req),
+      idempotencyKey(req),
     );
 
     res.status(201).json({ success: true, data: { issue } });

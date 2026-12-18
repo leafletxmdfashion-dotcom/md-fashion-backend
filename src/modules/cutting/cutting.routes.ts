@@ -1,5 +1,11 @@
 import { Router, type Request, type RequestHandler } from "express";
 
+import { prisma } from "../../db/prisma";
+import { correctionService, deleteSchema } from "../corrections/corrections";
+import { cutFromWastageRoute } from "../wastage/wastage-sources";
+import { registerCorrection } from "../corrections/registry";
+import { batchCorrection } from "./cutting.corrections";
+
 import { allRows, docNumber, sendCsv } from "../../lib/csv-export";
 import { BATCH_STATUS_LABEL, label, unitShort } from "../../lib/labels";
 import { errors } from "../../lib/errors";
@@ -87,7 +93,10 @@ export function lotRoutes(): Router {
 export function cuttingRoutes(): Router {
   const router = Router();
 
+  registerCorrection(batchCorrection);
+
   router.use(requireAuth);
+  cutFromWastageRoute(router);
 
   const view = requirePermission("production.view");
 
@@ -147,10 +156,34 @@ export function cuttingRoutes(): Router {
     res.json({ success: true, data: { batch } });
   }) satisfies RequestHandler);
 
-  router.delete("/:id", requirePermission("production.manage"), (async (req, res) => {
-    await cuttingService.remove(actorOf(req), idOf(req), clientMeta(req));
+  // A draft is simply removed (production.manage). A cutting that holds fabric is deleted through the
+  // corrections engine: cutting.reverse, or "Fix own entries" by the person who entered it; refused
+  // with the stitching issues to deal with first when its pieces have gone on.
+  router.delete("/:id", (async (req, res) => {
+    const id = idOf(req);
+    const found = await prisma.cuttingBatch.findUnique({ where: { id }, select: { status: true } });
 
-    res.json({ success: true, data: null });
+    if (!found) throw errors.notFound("Cutting");
+
+    if (found.status === "DELETED" || found.status === "REVERSED") {
+      throw errors.conflict("This cutting has already been deleted.");
+    }
+
+    if (found.status === "DRAFT") {
+      if (!can(req, "production.manage")) throw errors.forbidden();
+
+      await cuttingService.remove(actorOf(req), id, deleteSchema.parse(req.body ?? {}).reason, clientMeta(req));
+      res.json({ success: true, data: null });
+
+      return;
+    }
+
+    const { reason, currentSeason } = deleteSchema.parse(req.body ?? {});
+    const deleted = await correctionService.remove(actorOf(req), "cutting-batch", id, reason, clientMeta(req), {
+      currentSeason,
+    });
+
+    res.json({ success: true, data: { deleted } });
   }) satisfies RequestHandler);
 
   router.post("/:id/issue", requirePermission("cutting.issue"), (async (req, res) => {

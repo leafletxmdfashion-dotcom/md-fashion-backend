@@ -4,6 +4,7 @@ import { z } from "zod";
 import { prisma, Prisma, transaction } from "../../db/prisma";
 import { businessDate } from "../../lib/business-date";
 import { AppError, ErrorCode, errors } from "../../lib/errors";
+import { idempotencyKey, once } from "../../lib/idempotency";
 import { contains, page } from "../../lib/list-query";
 import { actorOf, can, clientMeta } from "../../lib/request";
 import { articleService } from "../articles/article.service";
@@ -14,14 +15,20 @@ import { requirePermission } from "../permissions/permission.middleware";
 import { itemSizeLabels } from "../godown/godown.service";
 import type { AuthContext, ClientMeta } from "../sessions/session.types";
 import { ratePerPiece } from "../stitching/stitching.schema";
+import { correctionService, deleteSchema } from "../corrections/corrections";
+import { registerCorrection, type CorrectionHandler } from "../corrections/registry";
+import { receiptRefsOfLot } from "../stitching/stitching.corrections";
 import { createIssues, issueNumber, wastageNumber } from "../stitching/stitching.service";
+import { describeSource, lockSource, wastageSourceRef } from "./source-ref";
+import { wastageSourceRoutes } from "./wastage-sources";
 
 // Items made from wastage. The factory does not weigh or cost its wastage: an entry only lists
 // what was made, item by item and size by size, and who stitches it. Each item becomes a new lot
 // (W-0001…) with no fabric, whose pieces go straight to a Jogadi team or one karigar; from then on
 // it is an ordinary lot (receive, rework, packing, godown, costing), and its cost is the work done
 // on it. One form may list several items: each gets its own entry and lot, posted together.
-// Nothing is edited: reversing an entry (allowed until anything has been received) cancels its lot.
+// An entry is edited through its issue (Stitching keeps the entry and its lot in step) and deleted
+// like any other record: receipts stop the delete; otherwise its lot is cancelled and the issue undone.
 
 type Tx = Prisma.TransactionClient;
 
@@ -45,6 +52,8 @@ const nameKey = (name: string) => name.toLowerCase().replace(/[^a-z0-9]+/g, "");
 const legacyCreateSchema = z
   .strictObject({
     entryDate: businessDate,
+    /** What the items were made from. Left out: not recorded (as on older entries). */
+    source: wastageSourceRef.optional(),
     operation: z.string().trim().min(1, "Enter the work, e.g. Full stitching.").max(60, "Keep it under 60 characters."),
     /** Blank = rate pending, as on any stitching issue. */
     rate: ratePerPiece.nullish().transform((value) => value ?? null),
@@ -93,6 +102,8 @@ const legacyCreateSchema = z
 const groupedCreateSchema = z
   .strictObject({
     entryDate: businessDate,
+    /** What the items were made from. Left out: not recorded (as on older entries). */
+    source: wastageSourceRef.optional(),
     operation: z.string().trim().min(1).max(60),
     teamId: z.uuid().optional(),
     karigarId: z.uuid().optional(),
@@ -141,6 +152,7 @@ const normalizedLegacySchema = legacyCreateSchema.transform((input) => ({
 }));
 const normalizedGroupedSchema = groupedCreateSchema.transform((input) => ({
   entryDate: input.entryDate,
+  source: input.source,
   operation: input.operation,
   teamId: input.teamId,
   karigarId: input.karigarId,
@@ -174,6 +186,9 @@ export const listSchema = z.object({
   search: z.string().trim().max(100).optional(),
   seasonId: z.uuid().optional(),
   status: z.enum(STATUSES).optional(),
+  /** Where a live entry's pieces are: still with the team, back and waiting to pack, or all packed. */
+  stage: z.enum(["WITH_TEAM", "TO_PACK", "DONE"]).optional(),
+  ratePending: z.enum(["1"]).optional(),
   page: z.coerce.number().int().min(1).max(100_000).default(1),
   pageSize: z.coerce.number().int().min(1).max(100).default(25),
 });
@@ -212,19 +227,26 @@ interface EntryRow {
   reversed_at: Date | null;
   reversed_by: string | null;
   reversal_reason: string | null;
+  source_movement_id: string | null;
+  source_fabric_id: string | null;
 }
+
+// How far a lot's pieces have gone; `l` is the entry's lot.
+const RECEIVED = Prisma.sql`COALESCE((SELECT sum(r.received) FROM stitching_issue_lines r
+  JOIN stitching_issues si ON si.id = r.issue_id AND si.status = 'POSTED' WHERE si.lot_id = l.id), 0)`;
+const GOOD = Prisma.sql`((SELECT COALESCE(sum(good), 0) FROM stitching_receipts WHERE lot_id = l.id AND status = 'POSTED')
+  + (SELECT COALESCE(sum(recovered), 0) FROM rework_items WHERE lot_id = l.id AND status <> 'CANCELLED'))`;
+const PACKED = Prisma.sql`(SELECT COALESCE(sum(pieces), 0) FROM packing_entries WHERE lot_id = l.id AND status = 'POSTED')`;
+const RATE_PENDING = Prisma.sql`(e.status = 'POSTED' AND EXISTS (
+  SELECT 1 FROM stitching_issues si WHERE si.lot_id = l.id AND si.status = 'POSTED' AND si.rate IS NULL))`;
 
 const ENTRY_SELECT = Prisma.sql`
   SELECT e.id, e.number, e.entry_date::text AS entry_date, e.status, e.pieces, e.notes,
          l.id AS lot_id, l.lot_number, l.status AS lot_status, l.article_id, l.article_code, l.article_name,
          i.id AS issue_id, i.number AS issue_number, i.team_name, i.operation, i.rate::text AS rate,
-         COALESCE((SELECT sum(r.received) FROM stitching_issue_lines r
-                   JOIN stitching_issues si ON si.id = r.issue_id AND si.status = 'POSTED'
-                   WHERE si.lot_id = l.id), 0)::int AS received,
-         ((SELECT COALESCE(sum(good), 0) FROM stitching_receipts WHERE lot_id = l.id AND status = 'POSTED')
-           + (SELECT COALESCE(sum(recovered), 0) FROM rework_items WHERE lot_id = l.id AND status <> 'CANCELLED'))::int AS good,
-         (SELECT COALESCE(sum(pieces), 0) FROM packing_entries WHERE lot_id = l.id AND status = 'POSTED')::int AS packed,
-         cu.name AS created_by, e.created_at, e.reversed_at, ru.name AS reversed_by, e.reversal_reason
+         ${RECEIVED}::int AS received, ${GOOD}::int AS good, ${PACKED}::int AS packed,
+         cu.name AS created_by, e.created_at, e.reversed_at, ru.name AS reversed_by, e.reversal_reason,
+         e.source_movement_id, e.source_fabric_id
   FROM wastage_entries e
   JOIN production_lots l ON l.id = e.lot_id
   JOIN users cu ON cu.id = e.created_by
@@ -234,8 +256,10 @@ const ENTRY_SELECT = Prisma.sql`
     WHERE si.lot_id = l.id ORDER BY si.number LIMIT 1
   ) i ON true`;
 
-function entryDto(row: EntryRow, showMoney: boolean) {
+async function entryDto(row: EntryRow, showMoney: boolean) {
   return {
+    /** The offcut or fabric the items were made from; null when none was recorded. */
+    source: await describeSource(prisma, { movementId: row.source_movement_id, fabricId: row.source_fabric_id }),
     id: row.id,
     number: row.number,
     code: wastageNumber(row.number),
@@ -279,31 +303,55 @@ async function list(query: z.infer<typeof listSchema>, showMoney: boolean) {
 
   if (query.status) clauses.push(Prisma.sql`e.status = ${query.status}`);
 
+  if (query.stage === "WITH_TEAM") clauses.push(Prisma.sql`e.status = 'POSTED' AND ${RECEIVED} < e.pieces`);
+
+  if (query.stage === "TO_PACK") {
+    clauses.push(Prisma.sql`e.status = 'POSTED' AND ${RECEIVED} >= e.pieces AND ${PACKED} < ${GOOD}`);
+  }
+
+  if (query.stage === "DONE") {
+    clauses.push(Prisma.sql`e.status = 'POSTED' AND ${RECEIVED} >= e.pieces AND ${PACKED} >= ${GOOD}`);
+  }
+
+  if (query.ratePending) clauses.push(RATE_PENDING);
+
   if (query.search) {
     const pattern = contains(query.search);
     const number = numberOf(query.search);
+    // "SI-12" finds the entry by the issue its pieces went out on.
+    const issue = /^si-?0*(\d{1,9})$/i.exec(query.search.trim());
 
+    // Item and lot (search_text), who stitches it (team or any worker on it), the work, WU- and SI-numbers.
     clauses.push(Prisma.sql`(l.search_text LIKE ${pattern}
-      OR EXISTS (SELECT 1 FROM stitching_issues si WHERE si.lot_id = l.id AND lower(si.team_name) LIKE ${pattern})
+      OR EXISTS (SELECT 1 FROM stitching_issues si WHERE si.lot_id = l.id
+                 AND (lower(si.team_name) LIKE ${pattern} OR lower(si.operation) LIKE ${pattern}
+                      ${issue ? Prisma.sql`OR si.number = ${Number(issue[1])}` : Prisma.empty}
+                      OR EXISTS (SELECT 1 FROM stitching_issue_members m
+                                 WHERE m.issue_id = si.id AND lower(m.karigar_name) LIKE ${pattern})))
       ${number === null ? Prisma.empty : Prisma.sql`OR e.number = ${number}`})`);
   }
 
   const filter = Prisma.sql`WHERE ${Prisma.join(clauses, " AND ")}`;
   const [rows, [count]] = await Promise.all([
     prisma.$queryRaw<EntryRow[]>`${ENTRY_SELECT} ${filter} ORDER BY e.entry_date DESC, e.number DESC ${page(query)}`,
-    prisma.$queryRaw<{ total: number; pieces: number; items: number }[]>`
+    prisma.$queryRaw<{ total: number; pieces: number; items: number; with_team: number; rate_pending: number }[]>`
       SELECT count(*)::int AS total,
+             COALESCE(sum(GREATEST(e.pieces - ${RECEIVED}, 0)) FILTER (WHERE e.status = 'POSTED'), 0)::int AS with_team,
+             count(*) FILTER (WHERE ${RATE_PENDING})::int AS rate_pending,
              COALESCE(sum(e.pieces) FILTER (WHERE e.status = 'POSTED'), 0)::int AS pieces,
              count(DISTINCT l.article_id) FILTER (WHERE e.status = 'POSTED')::int AS items
       FROM wastage_entries e JOIN production_lots l ON l.id = e.lot_id ${filter}`,
   ]);
 
   return {
-    entries: rows.map((row) => entryDto(row, showMoney)),
+    entries: await Promise.all(rows.map((row) => entryDto(row, showMoney))),
     total: count!.total,
     /** Pieces made by the posted entries matching the search, and how many different items. */
     pieces: count!.pieces,
     items: count!.items,
+    /** Of those: pieces the teams still hold, and entries whose rate is still to be set. */
+    withTeam: count!.with_team,
+    ratePending: count!.rate_pending,
   };
 }
 
@@ -319,7 +367,7 @@ async function get(id: string, showMoney: boolean) {
   });
 
   return {
-    ...entryDto(row, showMoney),
+    ...(await entryDto(row, showMoney)),
     lines: lines.map((line) => ({ size: line.sizeLabel, quantity: line.quantity })),
   };
 }
@@ -333,6 +381,7 @@ async function postEntry(
   article: { id: string; code: string; name: string },
   lines: { sizeLabel: string; quantity: number }[],
   rate: number | null,
+  source: { movementId: string | null; fabricId: string } | null,
 ) {
   const pieces = lines.reduce((sum, line) => sum + line.quantity, 0);
   const [{ number }] = (await tx.$queryRaw<{ number: number }[]>`
@@ -366,6 +415,8 @@ async function postEntry(
       entryDate: date,
       pieces,
       notes: input.notes,
+      sourceMovementId: source?.movementId ?? null,
+      sourceFabricId: source && !source.movementId ? source.fabricId : null,
       createdById: actor.user.id,
       lines: {
         createMany: {
@@ -405,8 +456,11 @@ async function postEntry(
 }
 
 /** Posts every item listed, in the order first listed; all or nothing. */
-async function create(actor: AuthContext, input: CreateInput, meta: ClientMeta) {
-  const ids = await transaction(async (tx) => {
+async function create(actor: AuthContext, input: CreateInput, meta: ClientMeta, key?: string) {
+  const { ids } = await transaction((tx) =>
+    once(tx, { key, actorId: actor.user.id, scope: "wastage-entry", body: input }, async () => {
+    const source = input.source ? await lockSource(tx, input.source) : null;
+
     // Items first (found by name or added), so rows naming one item resolve to it once.
     const articles: { id: string; code: string; name: string }[] = [];
 
@@ -466,61 +520,113 @@ async function create(actor: AuthContext, input: CreateInput, meta: ClientMeta) 
     const ids: string[] = [];
 
     for (const group of groups.values()) {
-      ids.push(await postEntry(tx, actor, meta, input, group.article, group.lines, group.rate));
+      ids.push(await postEntry(tx, actor, meta, input, group.article, group.lines, group.rate, source));
     }
 
-    return ids;
-  });
+    return { ids };
+    }),
+  );
 
   const showMoney = actor.user.permissions.has("costing.view");
 
   return Promise.all(ids.map((id) => get(id, showMoney)));
 }
 
+interface EntryDoc {
+  id: string;
+  number: number;
+  lot_id: string;
+  lot_number: string;
+  article_name: string;
+  team_name: string | null;
+  pieces: number;
+  created_by: string;
+  created_at: Date;
+}
+
+/** Cancels the entry's lot and undoes its issue. The caller has checked nothing has come back. */
+async function removeEntry(tx: Tx, actor: AuthContext, doc: EntryDoc, reason: string, meta: ClientMeta) {
+  const code = wastageNumber(doc.number);
+  const now = new Date();
+
+  await tx.stitchingIssue.updateMany({
+    where: { lotId: doc.lot_id, status: "POSTED" },
+    data: { status: "REVERSED", reversedAt: now, reversedById: actor.user.id, reversalReason: `${code}: ${reason}` },
+  });
+  await tx.wastageEntry.update({
+    where: { id: doc.id },
+    data: { status: "REVERSED", reversedAt: now, reversedById: actor.user.id, reversalReason: reason },
+  });
+  await tx.productionLot.update({ where: { id: doc.lot_id }, data: { status: "CANCELLED" } });
+  await recordAudit(tx, {
+    type: "WASTAGE_ENTRY_REVERSED",
+    ...audit(actor, meta),
+    metadata: { entryId: doc.id, lotId: doc.lot_id, reason },
+  });
+}
+
+/** An item made from wastage: its receipts stop a delete; deleting it cancels its lot and undoes its issue. */
+export const wastageCorrection: CorrectionHandler<EntryDoc> = {
+  kind: "wastage-entry",
+  permission: "stitching.reverse",
+  async load(tx, id, lock) {
+    const [doc] = await tx.$queryRaw<EntryDoc[]>`
+      SELECT e.id, e.number, e.lot_id, l.lot_number, l.article_name, e.pieces, e.created_by, e.created_at,
+             (SELECT si.team_name FROM stitching_issues si WHERE si.lot_id = l.id ORDER BY si.number LIMIT 1) AS team_name
+      FROM wastage_entries e JOIN production_lots l ON l.id = e.lot_id
+      WHERE e.id = ${id}::uuid AND e.status = 'POSTED' ${lock ? Prisma.sql`FOR UPDATE OF l, e` : Prisma.empty}`;
+
+    return doc ?? null;
+  },
+  ref: (doc) => ({
+    kind: "wastage-entry",
+    id: doc.id,
+    number: wastageNumber(doc.number),
+    label: `${wastageNumber(doc.number)} · ${doc.article_name} · ${doc.lot_number} · ${doc.pieces.toLocaleString("en-IN")} pcs`,
+    href: `/stitching?tab=wastage&entry=${doc.id}`,
+    postedAt: doc.created_at,
+  }),
+  createdById: (doc) => doc.created_by,
+  dependents: (tx, doc) => receiptRefsOfLot(tx, doc.lot_id),
+  async hardBlock(tx, doc) {
+    const [state] = await tx.$queryRaw<{ costs: number }[]>`
+      SELECT count(*)::int AS costs FROM lot_costs c WHERE c.lot_id = ${doc.lot_id}::uuid
+        -- Pay posted by its receipts goes when they are deleted: only costs added by hand stop it.
+        AND NOT EXISTS (SELECT 1 FROM stitching_receipts sr WHERE sr.lot_id = c.lot_id AND sr.status = 'POSTED')
+        AND c.reversal_of IS NULL AND NOT EXISTS (SELECT 1 FROM lot_costs r WHERE r.reversal_of = c.id)`;
+
+    return state!.costs > 0 ? `${doc.lot_number} has costs added on the Costing page. Remove them first.` : null;
+  },
+  effects: (_tx, doc) =>
+    Promise.resolve([
+      `Lot ${doc.lot_number} (${doc.pieces.toLocaleString("en-IN")} pcs of ${doc.article_name}) is cancelled`,
+      ...(doc.team_name ? [`Its issue to ${doc.team_name} is undone: nothing is left with them`] : []),
+    ]),
+  remove: (tx, actor, doc, reason, ctx) => removeEntry(tx, actor, doc, reason ?? "Deleted", ctx.meta),
+};
+
+/** The older Reverse call: the same delete, with its reason required. */
 async function reverse(actor: AuthContext, id: string, reason: string, meta: ClientMeta) {
   await transaction(async (tx: Tx) => {
-    const [entry] = await tx.$queryRaw<{ number: number; status: string; lot_id: string; lot_number: string }[]>`
-      SELECT e.number, e.status, e.lot_id, l.lot_number FROM wastage_entries e JOIN production_lots l ON l.id = e.lot_id
-      WHERE e.id = ${id}::uuid FOR UPDATE OF l, e`;
+    const [found] = await tx.$queryRaw<{ number: number; status: string; lot_number: string }[]>`
+      SELECT e.number, e.status, l.lot_number FROM wastage_entries e JOIN production_lots l ON l.id = e.lot_id
+      WHERE e.id = ${id}::uuid`;
 
-    if (!entry) throw errors.notFound("Wastage entry");
+    if (!found) throw errors.notFound("Wastage entry");
 
-    const code = wastageNumber(entry.number);
+    if (found.status === "REVERSED") throw errors.conflict(`${wastageNumber(found.number)} has already been reversed.`);
 
-    if (entry.status === "REVERSED") throw errors.conflict(`${code} has already been reversed.`);
+    const doc = (await wastageCorrection.load(tx, id, true))!;
 
-    const [state] = await tx.$queryRaw<{ received: number; costs: number }[]>`
-      SELECT
-        COALESCE((SELECT sum(r.received) FROM stitching_issue_lines r
-                  JOIN stitching_issues si ON si.id = r.issue_id AND si.status = 'POSTED'
-                  WHERE si.lot_id = ${entry.lot_id}::uuid), 0)::int AS received,
-        (SELECT count(*) FROM lot_costs c WHERE c.lot_id = ${entry.lot_id}::uuid
-           AND c.reversal_of IS NULL AND NOT EXISTS (SELECT 1 FROM lot_costs r WHERE r.reversal_of = c.id))::int AS costs`;
-
-    if (state!.received > 0) {
-      throw errors.conflict(`Pieces of ${entry.lot_number} have been received. Reverse those receipts first.`);
+    if ((await wastageCorrection.dependents(tx, doc)).length > 0) {
+      throw errors.conflict(`Pieces of ${found.lot_number} have been received. Reverse those receipts first.`);
     }
 
-    if (state!.costs > 0) {
-      throw errors.conflict(`${entry.lot_number} has costs added on the Costing page. Remove them first.`);
-    }
+    const blocked = await wastageCorrection.hardBlock(tx, doc);
 
-    const now = new Date();
+    if (blocked) throw errors.conflict(blocked);
 
-    await tx.stitchingIssue.updateMany({
-      where: { lotId: entry.lot_id, status: "POSTED" },
-      data: { status: "REVERSED", reversedAt: now, reversedById: actor.user.id, reversalReason: `${code}: ${reason}` },
-    });
-    await tx.wastageEntry.update({
-      where: { id },
-      data: { status: "REVERSED", reversedAt: now, reversedById: actor.user.id, reversalReason: reason },
-    });
-    await tx.productionLot.update({ where: { id: entry.lot_id }, data: { status: "CANCELLED" } });
-    await recordAudit(tx, {
-      type: "WASTAGE_ENTRY_REVERSED",
-      ...audit(actor, meta),
-      metadata: { entryId: id, lotId: entry.lot_id, reason },
-    });
+    await removeEntry(tx, actor, doc, reason, meta);
   });
 
   return get(id, actor.user.permissions.has("costing.view"));
@@ -540,6 +646,9 @@ export function wastageRoutes(): Router {
   const view = requirePermission("stitching.view");
   const showMoney = (req: Request) => can(req, "costing.view");
 
+  wastageSourceRoutes(router);
+  registerCorrection(wastageCorrection);
+
   router.get("/entries", view, (async (req, res) => {
     res.json({ success: true, data: await list(listSchema.parse(req.query), showMoney(req)) });
   }) satisfies RequestHandler);
@@ -549,7 +658,7 @@ export function wastageRoutes(): Router {
   }) satisfies RequestHandler);
 
   router.post("/entries", requirePermission("stitching.issue"), (async (req, res) => {
-    const entries = await create(actorOf(req), createSchema.parse(req.body), clientMeta(req));
+    const entries = await create(actorOf(req), createSchema.parse(req.body), clientMeta(req), idempotencyKey(req));
 
     res.status(201).json({ success: true, data: { entries } });
   }) satisfies RequestHandler);
@@ -558,6 +667,15 @@ export function wastageRoutes(): Router {
     const { reason } = reverseSchema.parse(req.body);
 
     res.json({ success: true, data: { entry: await reverse(actorOf(req), idOf(req), reason, clientMeta(req)) } });
+  }) satisfies RequestHandler);
+
+  // DELETE: stitching.reverse, or "Fix own entries" by the person who entered it (checked inside).
+  // Refused with the receipts to deal with first when pieces have come back.
+  router.delete("/entries/:id", (async (req, res) => {
+    const { reason } = deleteSchema.parse(req.body ?? {});
+    const deleted = await correctionService.remove(actorOf(req), "wastage-entry", idOf(req), reason, clientMeta(req));
+
+    res.json({ success: true, data: { deleted } });
   }) satisfies RequestHandler);
 
   return router;

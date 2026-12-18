@@ -2,6 +2,7 @@ import { z } from "zod";
 
 import { columnQueryFields, type ColumnQuery, type ColumnSpecs } from "../../lib/list-query";
 import { personLoginSchema } from "../users/user.schema";
+import { WORK_PURPOSES } from "./season-roster";
 
 /**
  * What a person works as: the system's job roles (Owner, Admin and Viewer are login roles, not jobs), so a
@@ -65,6 +66,8 @@ export const karigarSchema = z
     /** A new login for this person, created with the record (needs users.manage). */
     login: personLoginSchema.optional(),
     notes: optionalText(500),
+    /** Set after the user was shown the people with this name or phone and said this is someone else. */
+    confirmDistinct: z.boolean().optional(),
   })
   // Cutting masters are always paid by the season (rates per item, set on the season), and only they are.
   .transform((input) =>
@@ -77,12 +80,33 @@ export const karigarSchema = z
 
 export const karigarListQuerySchema = z.object({
   search: z.string().trim().max(100).optional(),
+  /** The season whose roster to show; the open one when left out. */
+  seasonId: z.uuid().optional(),
+  /** active: on that season's roster. archived: everyone else (archived there, or never enrolled). */
+  roster: z.enum(["active", "archived"]).optional(),
   ...columnQueryFields(KARIGAR_COLUMNS),
   page: z.coerce.number().int().min(1).max(100_000).default(1),
   pageSize: z.coerce.number().int().min(1).max(100).default(25),
 });
 
-export const karigarOptionsQuerySchema = z.object({ category: z.enum(KARIGAR_CATEGORIES).optional() });
+export const karigarOptionsQuerySchema = z.object({
+  category: z.enum(KARIGAR_CATEGORIES).optional(),
+  /** The work being assigned: only people whose job fits it. */
+  purpose: z.enum(WORK_PURPOSES).optional(),
+  /** all: everyone on file, for paying people who have left. Default: who can be given work now. */
+  scope: z.enum(["all"]).optional(),
+});
+
+export const membershipSchema = z.strictObject({
+  seasonId: z.uuid("Choose a season."),
+  status: z.enum(["ACTIVE", "ARCHIVED"]),
+  reason: optionalText(300),
+});
+
+export const duplicateQuerySchema = z.object({
+  name: z.string().trim().min(1).max(100),
+  phone: z.string().trim().max(20).optional(),
+});
 
 export type KarigarInput = z.infer<typeof karigarSchema>;
 

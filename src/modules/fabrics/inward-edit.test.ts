@@ -106,7 +106,7 @@ describe("edit a purchase", () => {
     expect(res.status).toBe(409);
     expect(res.body.error.code).toBe("BLOCKED");
     expect(res.body.error.blockers).toEqual([
-      expect.objectContaining({ kind: "cuttingBatch", label: expect.stringContaining("LOT-1") }),
+      expect.objectContaining({ kind: "cutting-batch", label: expect.stringContaining("LOT-1") }),
     ]);
 
     // Raising the quantity takes nothing away: allowed.
@@ -189,7 +189,7 @@ describe("delete a purchase", () => {
     const impact = (await client.get(`/api/v1/corrections/inward/${inward.id}/impact`)).body.data;
 
     expect(impact.deletable).toBe(false);
-    expect(impact.blockers).toEqual([expect.objectContaining({ kind: "cuttingBatch" })]);
+    expect(impact.blockers).toEqual([expect.objectContaining({ kind: "cutting-batch" })]);
     expect((await client.send("delete", `/api/v1/fabrics/inwards/${inward.id}`, {})).status).toBe(409);
   });
 

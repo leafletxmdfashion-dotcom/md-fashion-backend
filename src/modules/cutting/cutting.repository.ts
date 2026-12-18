@@ -43,6 +43,7 @@ const BATCH_INCLUDE = {
   createdBy: { select: { name: true } },
   finalizedBy: { select: { name: true } },
   reversedBy: { select: { name: true } },
+  replacedBy: { select: { id: true } },
 } satisfies Prisma.CuttingBatchInclude;
 
 export type BatchRecord = Prisma.CuttingBatchGetPayload<{ include: typeof BATCH_INCLUDE }>;
@@ -324,7 +325,7 @@ const LOT_FROM = Prisma.raw(`
 
 export async function listLots(query: LotListQuery): Promise<{ lots: LotListItem[]; total: number }> {
   // Lots made from wastage live on the Stitching page's Wastage tab, not among cut lots.
-  const clauses = [...columnFilters(LOT_COLUMNS, query), Prisma.sql`l.source = 'CUTTING'`];
+  const clauses = [...columnFilters(LOT_COLUMNS, query), Prisma.sql`l.source <> 'WASTAGE'`];
 
   if (query.search) clauses.push(Prisma.sql`l.search_text LIKE ${contains(query.search)}`);
 
@@ -456,6 +457,12 @@ export async function listBatches(query: BatchListQuery): Promise<{ batches: Bat
   }
 
   if (query.lotId) clauses.push(Prisma.sql`b.lot_id = ${query.lotId}::uuid`);
+
+  // One row per number: a revision an edit replaced is history, on the current one's timeline.
+  clauses.push(Prisma.sql`NOT EXISTS (SELECT 1 FROM cutting_batches n WHERE n.replaces_id = b.id)`);
+  clauses.push(
+    query.deleted ? Prisma.sql`b.status IN ('REVERSED', 'DELETED')` : Prisma.sql`b.status NOT IN ('REVERSED', 'DELETED')`,
+  );
 
   const filter = where(clauses);
   const order = orderBy(BATCH_COLUMNS, query, "b.cutting_date DESC", "b.number DESC");

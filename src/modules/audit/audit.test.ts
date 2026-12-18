@@ -1,3 +1,4 @@
+import { factoryToday } from "../../lib/business-date";
 import { beforeEach, describe, expect, it } from "vitest";
 
 import { karigar, post } from "../../test/fixtures";
@@ -107,7 +108,7 @@ describe("audit log", () => {
     expect((await events(owner, `?recordId=${team.record!.id}`)).total).toBe(1);
     expect((await events(owner, "?role=OWNER")).events.every((event) => event.actor?.roleKey === "OWNER")).toBe(true);
 
-    const today = new Date().toISOString().slice(0, 10);
+    const today = factoryToday();
 
     expect((await events(owner, `?from=2000-01-01&to=2000-01-31`)).total).toBe(0);
     expect((await events(owner, `?from=${today}&to=${today}`)).total).toBeGreaterThan(0);
