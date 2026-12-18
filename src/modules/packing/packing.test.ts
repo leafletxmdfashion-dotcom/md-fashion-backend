@@ -74,6 +74,23 @@ describe("packing queue", () => {
 });
 
 describe("packing", () => {
+  it("excludes inactive packing members from new earnings", async () => {
+    const { owner, lotId, teamId, puja } = await setup();
+    const input = { lotId, teamId, rate: 3, packDate: today, lines: [{ sizeLabel: "S", quantity: 1 }] };
+    await post(owner, "/api/v1/packing/entries", input);
+    const off = await owner.send("put", `/api/v1/karigars/${puja}`, {
+      name: "Puja", category: "PACKING_STAFF", payMode: "PER_PIECE", active: false,
+    });
+    expect(off.status).toBe(200);
+
+    const { entry } = await post(owner, "/api/v1/packing/entries", input);
+    expect(entry.members.map((member: { name: string; earning: string }) => [member.name, member.earning])).toEqual([
+      ["Asha", "1.50"],
+      ["Raju", "1.50"],
+    ]);
+    expect(await ledger(puja)).toEqual([{ type: "EARNING", source_type: "PACKING", amount: "1.00" }]);
+  });
+
   it("packs per size by a team at a rate, splits the pay equally, books the cost and fills the godown", async () => {
     const { owner, lotId, teamId, puja, asha } = await setup();
 
@@ -468,5 +485,162 @@ describe("one packer and rate pending", () => {
     expect(
       (await owner.send("post", `/api/v1/packing/entries/${entry.id}/rate`, { rate: 2, reason: "x" })).status,
     ).toBe(409);
+  });
+});
+
+describe("packing without a paid assignee", () => {
+  const unassigned = (lotId: string, quantity: number, extra: object = {}) => ({
+    lotId,
+    payMode: "UNASSIGNED",
+    packDate: today,
+    lines: [{ sizeLabel: "S", quantity }],
+    ...extra,
+  });
+  const pendingRates = async (client: TestClient) =>
+    (await client.get("/api/v1/packing/entries")).body.data.summary.ratePending as number;
+
+  it("unassigned_pack_moves_stock_without_pay", async () => {
+    const { owner, lotId, puja, teamId } = await setup();
+
+    // Nobody and no rate may ride along, however the request is made.
+    for (const extra of [{ teamId }, { packerId: puja }, { rate: 2 }]) {
+      const forged = await owner.send("post", "/api/v1/packing/entries", unassigned(lotId, 10, extra));
+
+      expect(forged.status, JSON.stringify(extra)).toBe(400);
+    }
+
+    const empty = await owner.send("post", "/api/v1/packing/entries", unassigned(lotId, 0));
+
+    expect(empty.status).toBe(400);
+
+    const { entry } = await post(owner, "/api/v1/packing/entries", unassigned(lotId, 10));
+
+    expect(entry).toMatchObject({
+      payMode: "UNASSIGNED",
+      pieces: 10,
+      rate: null,
+      ratePending: false,
+      earning: "0.00",
+      members: [],
+      packedBy: { kind: "NONE", id: null, name: "No packing pay" },
+    });
+    // 20 Good S: 10 in the godown, 10 still to pack; no pay, no cost, nothing waiting for a rate.
+    expect(await stock()).toEqual([{ name: "Polo", size: "S", balance: 10 }]);
+    expect((await queue(owner)).lots[0]!.sizes[0]).toEqual({ size: "S", good: 20, packed: 10, waiting: 10 });
+    expect((await sql("SELECT count(*)::int AS n FROM karigar_ledger WHERE source_type = 'PACKING'")).rows[0].n).toBe(0);
+    expect((await sql("SELECT count(*)::int AS n FROM lot_costs WHERE kind = 'PACKING_LABOUR'")).rows[0].n).toBe(0);
+    expect(await pendingRates(owner)).toBe(0);
+    expect((await owner.get("/api/v1/packing/entries?ratePending=1")).body.data.entries).toEqual([]);
+    expect((await owner.get("/api/v1/dashboard")).body.data.waiting.packingRates).toEqual({ entries: 0, pieces: 0 });
+
+    const audit = await sql("SELECT metadata FROM audit_events WHERE event_type = 'PACKING_POSTED'");
+
+    expect(audit.rows[0].metadata).toMatchObject({ payMode: "UNASSIGNED", members: 0 });
+
+    // In assigned mode a person who is not packing staff is still refused.
+    const tailor = await karigar(owner, "Tara");
+    const wrongJob = await owner.send("post", "/api/v1/packing/entries", {
+      lotId,
+      payMode: "ASSIGNED",
+      packerId: tailor,
+      packDate: today,
+      lines: [{ sizeLabel: "S", quantity: 1 }],
+    });
+
+    expect(wrongJob.status).toBe(400);
+  });
+
+  it("unassigned_pack_cannot_set_rate", async () => {
+    const { owner, lotId } = await setup();
+    const { entry } = await post(owner, "/api/v1/packing/entries", unassigned(lotId, 5));
+    const res = await owner.send("post", `/api/v1/packing/entries/${entry.id}/rate`, { rate: 2 });
+
+    expect(res.status).toBe(409);
+    expect(res.body.error.message).toMatch(/packed without packing pay/);
+    expect((await sql("SELECT count(*)::int AS n FROM karigar_ledger WHERE source_type = 'PACKING'")).rows[0].n).toBe(0);
+  });
+
+  it("paid_and_unassigned_entries_roll_up_separately", async () => {
+    const { owner, lotId, teamId } = await setup();
+
+    await post(owner, "/api/v1/packing/entries", unassigned(lotId, 4));
+    await post(owner, "/api/v1/packing/entries", {
+      lotId,
+      teamId,
+      rate: 3,
+      packDate: today,
+      lines: [{ sizeLabel: "S", quantity: 6 }],
+    });
+    // Old callers that send no mode are assigned, and may leave the rate for later.
+    const { entry: pending } = await post(owner, "/api/v1/packing/entries", {
+      lotId,
+      teamId,
+      packDate: today,
+      lines: [{ sizeLabel: "S", quantity: 2 }],
+    });
+
+    expect(pending).toMatchObject({ payMode: "ASSIGNED", ratePending: true });
+
+    const list = (await owner.get("/api/v1/packing/entries")).body.data;
+
+    // Every piece counts as packed; only the paid entry earns; only the assigned one waits for a rate.
+    expect(list.summary).toMatchObject({ entries: 3, pieces: 12, earning: "18.00", ratePending: 1 });
+    expect(
+      list.entries.map((row: { pieces: number; payMode: string; ratePending: boolean }) => [
+        row.pieces,
+        row.payMode,
+        row.ratePending,
+      ]),
+    ).toEqual(
+      expect.arrayContaining([
+        [4, "UNASSIGNED", false],
+        [6, "ASSIGNED", false],
+        [2, "ASSIGNED", true],
+      ]),
+    );
+
+    // Staff productivity is about people: the unassigned 4 are not anybody's.
+    const staff = (await owner.get("/api/v1/packing/staff")).body.data.staff;
+
+    expect(staff).toHaveLength(1);
+    expect(staff[0]).toMatchObject({ name: "Pack A", entries: 2, pieces: 8, earned: "18.00" });
+    expect((await owner.get("/api/v1/packing/summary")).body.data).toMatchObject({
+      packedToday: 12,
+      entriesToday: 3,
+      packersToday: 1,
+    });
+    expect((await queue(owner)).lots[0]!.sizes[0]).toMatchObject({ packed: 12, waiting: 8 });
+    expect(await stock()).toEqual([{ name: "Polo", size: "S", balance: 12 }]);
+
+    const csv = await owner.get("/api/v1/packing/entries/export");
+
+    expect(csv.text).toMatch(/No packing pay/);
+  });
+
+  it("unassigned_pack_delete_and_dispatch_dependency", async () => {
+    const { owner, lotId } = await setup();
+    const { entry: kept } = await post(owner, "/api/v1/packing/entries", unassigned(lotId, 6));
+    const { entry: undone } = await post(owner, "/api/v1/packing/entries", unassigned(lotId, 4));
+
+    // Undoing one puts its pieces back in the queue and takes them out of the godown: nothing is lost.
+    await post(owner, `/api/v1/packing/entries/${undone.id}/reverse`, { reason: "Counted twice" }, 200);
+    expect(await stock()).toEqual([{ name: "Polo", size: "S", balance: 6 }]);
+    expect((await queue(owner)).lots[0]!.sizes[0]).toEqual({ size: "S", good: 20, packed: 6, waiting: 14 });
+
+    // Once the goods have gone out, the entry says what to undo first.
+    const articleId = (await sql("SELECT article_id FROM production_lots WHERE id = $1", [lotId])).rows[0].article_id;
+
+    await post(owner, "/api/v1/godown/dispatches", {
+      dispatchDate: today,
+      party: "Shop",
+      challan: "CH-1",
+      lines: [{ articleId, sizeLabel: "S", quantity: 5 }],
+    });
+
+    const blocked = await owner.send("post", `/api/v1/packing/entries/${kept.id}/reverse`, { reason: "Wrong lot" });
+
+    expect(blocked.status).toBe(409);
+    expect(blocked.body.error.message).toMatch(/Only 1 piece.* left in the godown.*dispatch/);
+    expect(await stock()).toEqual([{ name: "Polo", size: "S", balance: 1 }]);
   });
 });

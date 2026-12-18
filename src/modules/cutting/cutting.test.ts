@@ -1,3 +1,4 @@
+import { factoryToday } from "../../lib/business-date";
 import { beforeEach, describe, expect, it } from "vitest";
 
 import { createUser, loggedInClient, resetDatabase, sql, type TestClient } from "../../test/helpers";
@@ -9,7 +10,7 @@ beforeEach(async () => {
   await resetDatabase();
 });
 
-const today = new Date().toISOString().slice(0, 10);
+const today = factoryToday();
 
 interface Batch {
   id: string;
@@ -333,7 +334,9 @@ describe("issue, returns and validation", () => {
     const removed = await owner.send("put", `/api/v1/cutting-batches/${batch.id}`, draft(masterId, [black("10")]));
 
     expect(removed.status).toBe(400);
-    expect((await owner.send("delete", `/api/v1/cutting-batches/${batch.id}`)).status).toBe(409);
+    // An issued cutting can be deleted: its fabric goes back to the store (see cutting-edit.test.ts).
+    expect((await owner.send("delete", `/api/v1/cutting-batches/${batch.id}`)).status).toBe(200);
+    expect((await owner.get(`/api/v1/cutting-batches/${batch.id}`)).body.data.batch.status).toBe("DELETED");
   });
 
   it("rejects a return above the issue and bad repetitions with field messages", async () => {

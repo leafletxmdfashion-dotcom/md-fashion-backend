@@ -14,6 +14,7 @@ export function fabricRoutes(): Router {
   const view = requirePermission("fabric.view");
 
   router.get("/", view, fabricController.list);
+  router.post("/", requirePermission("fabric.manage"), fabricController.create);
 
   router.get("/options", view, fabricController.options);
   router.get("/movements", view, fabricController.movements);

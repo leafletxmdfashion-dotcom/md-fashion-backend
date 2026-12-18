@@ -10,6 +10,7 @@ import { activeAtSeason } from "../../lib/season-query";
 import { recordAudit } from "../audit/audit.service";
 import { requireAuth } from "../auth/auth.middleware";
 import { dashboardService } from "../dashboard/dashboard";
+import { enrollSeason, resumeSeason } from "../karigars/season-roster";
 import { requirePermission } from "../permissions/permission.middleware";
 import type { Permission } from "../permissions/permission.types";
 import type { AuthContext, ClientMeta } from "../sessions/session.types";
@@ -52,7 +53,13 @@ const notes = z
  */
 const seasonStart = z.iso.date("Enter a valid date.");
 
-export const startSchema = z.strictObject({ name, startDate: seasonStart, notes });
+export const startSchema = z.strictObject({
+  name,
+  startDate: seasonStart,
+  notes,
+  /** The people reviewed and kept for this season. Left out: everyone active today carries on. */
+  rosterIds: z.array(z.uuid()).max(5000).optional(),
+});
 
 export const updateSchema = z.strictObject({
   name: name.optional(),
@@ -210,10 +217,17 @@ async function start(actor: AuthContext, input: z.infer<typeof startSchema>, met
 
     if (first) await tx.$executeRaw`SELECT assign_first_season_postings(${created.id}::uuid)`;
 
+    await enrollSeason(tx, created.id, input.rosterIds, actor.user.id);
+
     await recordAudit(tx, {
       type: "SEASON_STARTED",
       ...audit(actor, meta),
-      metadata: { seasonId: created.id, name: input.name, startDate: input.startDate },
+      metadata: {
+        seasonId: created.id,
+        name: input.name,
+        startDate: input.startDate,
+        ...(input.rosterIds ? { roster: input.rosterIds.length } : {}),
+      },
     });
 
     return created.id;
@@ -372,7 +386,7 @@ async function closeBlockers(db: Tx | typeof prisma, seasonId: string, from: str
       (SELECT count(*) FROM cutting_batches WHERE status = 'ISSUED')::int AS drafts,
       (SELECT count(*) FROM stitching_issues WHERE status = 'POSTED' AND rate IS NULL
           AND season_id = ${seasonId}::uuid AND issue_date BETWEEN ${from}::date AND ${to}::date)::int AS stitching,
-      (SELECT count(*) FROM packing_entries WHERE status = 'POSTED' AND rate IS NULL
+      (SELECT count(*) FROM packing_entries WHERE status = 'POSTED' AND pay_mode = 'ASSIGNED' AND rate IS NULL
           AND season_id = ${seasonId}::uuid AND pack_date BETWEEN ${from}::date AND ${to}::date)::int AS packing`;
   const blockers: Blocker[] = [];
 
@@ -645,6 +659,7 @@ async function reopen(actor: AuthContext, id: string, reason: string, meta: Clie
       data: { status: "OPEN", endDate: null, closedById: null, closedAt: null, closing: Prisma.DbNull },
     });
     await unsettleSeason(tx, actor, id, reason);
+    await resumeSeason(tx, id, actor.user.id);
     await recordAudit(tx, { type: "SEASON_REOPENED", ...audit(actor, meta), metadata: { seasonId: id, reason } });
   });
 

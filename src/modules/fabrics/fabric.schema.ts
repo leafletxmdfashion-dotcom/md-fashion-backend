@@ -106,6 +106,25 @@ export const updateFabricSchema = z.strictObject({
   description: optionalText(500),
 });
 
+/**
+ * A fabric added on its own (no purchase, no stock): a name to attribute scrap or wastage to.
+ * An existing name is that fabric.
+ */
+export const createFabricSchema = z.strictObject({
+  name: fabricName,
+  unit: z.enum(FABRIC_UNITS, { error: "Choose a unit." }),
+});
+
+/** Pickers. Default: fabrics in use. scope=all: every fabric, zero stock included; searchable, paged. */
+export const fabricOptionsQuerySchema = z.object({
+  scope: z.enum(["used", "all"]).default("used"),
+  search: z.string().trim().max(100).optional(),
+  page: z.coerce.number().int().min(1).max(100_000).optional(),
+  pageSize: z.coerce.number().int().min(1).max(200).default(50),
+});
+
+export type FabricOptionsQuery = z.infer<typeof fabricOptionsQuerySchema>;
+
 export const reverseInwardSchema = z.strictObject({ reason });
 
 /**
@@ -142,6 +161,8 @@ export const deleteInwardSchema = z.strictObject({
     .max(500, "Keep this under 500 characters.")
     .nullish()
     .transform((value) => value || null),
+  /** A purchase of an ended season: post the correction today, in the open season. */
+  currentSeason: z.boolean().optional(),
 });
 
 export const adjustmentSchema = z.strictObject({

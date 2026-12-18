@@ -1,5 +1,9 @@
 import { Router, type Request, type RequestHandler } from "express";
 
+import { correctionService, deleteSchema } from "../corrections/corrections";
+import { registerCorrection } from "../corrections/registry";
+import { packingCorrection } from "./packing.corrections";
+
 import { z } from "zod";
 
 import { allRows, docNumber, sendCsv } from "../../lib/csv-export";
@@ -89,6 +93,8 @@ async function packerRows(req: Request) {
 
 export function packingRoutes(): Router {
   const router = Router();
+
+  registerCorrection(packingCorrection);
 
   router.use(requireAuth);
 
@@ -270,6 +276,16 @@ export function packingRoutes(): Router {
     const entry = await packingService.setRate(actorOf(req), idOf(req), setRateSchema.parse(req.body), clientMeta(req));
 
     res.json({ success: true, data: { entry } });
+  }) satisfies RequestHandler);
+
+  // Delete: packing.manage, or "Fix own entries" by the person who entered it (checked inside).
+  router.delete("/entries/:id", (async (req, res) => {
+    const { reason, currentSeason } = deleteSchema.parse(req.body ?? {});
+    const deleted = await correctionService.remove(actorOf(req), "packing-entry", idOf(req), reason, clientMeta(req), {
+      currentSeason,
+    });
+
+    res.json({ success: true, data: { deleted } });
   }) satisfies RequestHandler);
 
   router.post("/entries/:id/reverse", manage, (async (req, res) => {

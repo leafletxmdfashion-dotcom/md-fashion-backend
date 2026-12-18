@@ -1,7 +1,9 @@
 import { isUniqueViolation, prisma, transaction, type Db } from "../../db/prisma";
+import { factoryToday } from "../../lib/business-date";
 import { canCorrect } from "../../lib/can-correct";
 import { AppError, ErrorCode, errors } from "../../lib/errors";
 import { recordAudit, type AuditValue } from "../audit/audit.service";
+import { endedSeasonOf, type RemoveContext } from "../corrections/registry";
 import { recostCutting, recostProvisionalCutting } from "../cutting/cutting.service";
 import { getSettings } from "../settings/settings";
 import type { AuthContext, ClientMeta } from "../sessions/session.types";
@@ -11,6 +13,7 @@ import {
   type AddBillInput,
   type AdjustmentInput,
   type CreateInwardInput,
+  type FabricOptionsQuery,
   type EditInwardInput,
   type EditInwardValues,
   type FabricListQuery,
@@ -87,8 +90,22 @@ export const fabricService = {
     return fabricRepository.list(query);
   },
 
-  options() {
-    return fabricRepository.options();
+  options(query?: FabricOptionsQuery) {
+    return fabricRepository.options(query);
+  },
+
+  /**
+   * Adds a fabric on its own: no purchase, no stock, no cost. A name already in use (any case) is
+   * that fabric, returned as it is; a different unit for it is refused.
+   */
+  createMaster(actor: AuthContext, input: { name: string; unit: CreateInwardInput["unit"] }, meta: ClientMeta) {
+    return transaction(async (tx) => {
+      const existing = Boolean(await fabricRepository.lockByName(tx, input.name));
+      const id = await resolveFabric(tx, actor, { fabricName: input.name, unit: input.unit, lowStockThreshold: undefined, description: undefined }, meta);
+      const [fabric] = await fabricRepository.options({ id }, tx);
+
+      return { existing, fabric: fabric! };
+    });
   },
 
   async get(id: string): Promise<FabricDto> {
@@ -171,6 +188,17 @@ async function editable(tx: Db, actor: AuthContext, id: string): Promise<InwardD
   if (!inward) throw errors.notFound("Purchase");
   if (!canCorrect(actor, "fabric.reverse", inward)) throw errors.forbidden();
   if (inward.reversal) throw errors.conflict(STALE);
+
+  // The day a season ends can also be the day the next one starts, so the date lock alone would
+  // let this through and quietly rewrite the ended season.
+  const ended = await endedSeasonOf(tx, "fabric_inwards", id);
+
+  if (ended) {
+    throw errors.conflict(
+      `${inwardNumber(inward.number)} belongs to the ended season ${ended}. Use Correct in current season.`,
+    );
+  }
+
   return inward;
 }
 
@@ -207,21 +235,25 @@ export async function removeInward(
   actor: AuthContext,
   inward: InwardDto,
   reason: string | null,
-  ctx: { chainId: string | null; meta: ClientMeta },
+  ctx: RemoveContext,
 ): Promise<void> {
+  // A purchase of an ended season leaves the stock today, in the open season: the ended season
+  // keeps the purchase it closed with, and the current one shows the correction.
+  const date = ctx.seasonCorrection ? factoryToday() : inward.inwardDate;
+
   await fabricRepository.lock(tx, inward.fabric.id);
-  await assertStockCovers(tx, inward, [{ date: inward.inwardDate, quantity: -inward.quantity }]);
+  await assertStockCovers(tx, inward, [{ date, quantity: -inward.quantity }]);
   await inwardRepository.markReversed(tx, inward.id, actor.user.id, reason);
   await fabricRepository.addMovement(tx, {
     fabricId: inward.fabric.id,
-    date: inward.inwardDate,
+    date,
     type: "PURCHASE_REVERSAL",
     quantity: inward.quantity,
     inwardId: inward.id,
     reason,
     createdBy: actor.user.id,
   });
-  const recosted = await recost(tx, actor, inward.fabric.id, inward.inwardDate);
+  const recosted = await recost(tx, actor, inward.fabric.id, date);
   await recordAudit(tx, {
     type: "FABRIC_INWARD_DELETED",
     ...audit(actor, ctx.meta),

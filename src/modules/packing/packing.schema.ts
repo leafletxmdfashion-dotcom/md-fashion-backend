@@ -10,8 +10,8 @@ export const ENTRY_COLUMNS: ColumnSpecs = {
   lot: { type: "text", sql: "l.search_text", sortSql: "l.lot_key" },
   packer: {
     type: "text",
-    sql: "lower(COALESCE(e.team_name, e.packer_name))",
-    sortSql: "COALESCE(e.team_name, e.packer_name)",
+    sql: "lower(COALESCE(e.team_name, e.packer_name, 'No packing pay'))",
+    sortSql: "COALESCE(e.team_name, e.packer_name, 'No packing pay')",
   },
   pieces: { type: "number", sql: "e.pieces" },
   status: { type: "enum", sql: "e.period_status", values: ["POSTED", "REVERSED"] },
@@ -21,8 +21,8 @@ export const LINE_COLUMNS: ColumnSpecs = {
   date: { type: "date", sql: "e.pack_date", seasonSql: "e.season_id" },
   packer: {
     type: "text",
-    sql: "lower(COALESCE(e.team_name, e.packer_name))",
-    sortSql: "COALESCE(e.team_name, e.packer_name)",
+    sql: "lower(COALESCE(e.team_name, e.packer_name, 'No packing pay'))",
+    sortSql: "COALESCE(e.team_name, e.packer_name, 'No packing pay')",
   },
   item: { type: "text", sql: "lower(l.article_name)", sortSql: "l.article_name" },
   size: { type: "text", sql: "lower(pl.size_label)", sortSql: "pl.size_label" },
@@ -39,6 +39,8 @@ const notes = z
 export const packSchema = z
   .strictObject({
     lotId: z.uuid("Choose a lot."),
+    /** ASSIGNED (default): one packing team or person is paid. UNASSIGNED: the pieces move, nobody is paid. */
+    payMode: z.enum(["ASSIGNED", "UNASSIGNED"]).default("ASSIGNED"),
     /** A packing team, or (packerId) one person packing on their own. */
     teamId: z.uuid("Choose the packing team or person.").optional(),
     packerId: z.uuid("Choose the packing team or person.").optional(),
@@ -63,7 +65,19 @@ export const packSchema = z
       .refine((lines) => lines.length > 0, "Enter the pieces packed."),
   })
   .superRefine((input, ctx) => {
-    if (Boolean(input.teamId) === Boolean(input.packerId)) {
+    if (input.payMode === "UNASSIGNED") {
+      if (input.teamId || input.packerId) {
+        ctx.addIssue({
+          code: "custom",
+          path: ["teamId"],
+          message: "Packing without pay has no team or person. Choose one, or pack with pay.",
+        });
+      }
+
+      if (input.rate !== null) {
+        ctx.addIssue({ code: "custom", path: ["rate"], message: "Packing without pay has no rate." });
+      }
+    } else if (Boolean(input.teamId) === Boolean(input.packerId)) {
       ctx.addIssue({ code: "custom", path: ["teamId"], message: "Choose the packing team or person." });
     }
 

@@ -421,7 +421,11 @@ describe("seasons", () => {
     const ended = await client.send("post", `/api/v1/seasons/${old.id}/end`, { endDate: today, payAtCut: true });
     expect(ended.status, JSON.stringify(ended.body)).toBe(200);
     expect((await start(client, { name: "Next", startDate: today })).status).toBe(201);
-    await post(client, `/api/v1/cutting-batches/${batch}/reverse`, { reason: "Correction" }, 201);
+    // A closed record is only corrected on request, in the season open today.
+    expect((await client.send("post", `/api/v1/cutting-batches/${batch}/reverse`, { reason: "Correction" })).status).toBe(409);
+    expect(
+      (await client.send("delete", `/api/v1/cutting-batches/${batch}`, { currentSeason: true, reason: "Correction" })).status,
+    ).toBe(200);
     const summary = (await client.get(`/api/v1/seasons/${old.id}/summary`)).body.data;
     expect(summary.lots.find((row: { lotId: string }) => row.lotId === lot.lotId)).toMatchObject({ cut: 84 });
     expect(summary.sections.cutting.byItem).toMatchObject([{ pieces: 84 }]);
@@ -496,7 +500,10 @@ describe("seasons", () => {
     const ended = await client.send("post", `/api/v1/seasons/${old.id}/end`, { endDate: today, payAtCut: true });
     expect(ended.status, JSON.stringify(ended.body)).toBe(200);
     expect((await start(client, { name: "Next", startDate: today })).status).toBe(201);
-    await post(client, `/api/v1/stitching/receipts/${receiptId}/reverse`, { reason: "Correction" }, 200);
+    expect((await client.send("post", `/api/v1/stitching/receipts/${receiptId}/reverse`, { reason: "Correction" })).status).toBe(409);
+    expect(
+      (await client.send("delete", `/api/v1/stitching/receipts/${receiptId}`, { currentSeason: true, reason: "Correction" })).status,
+    ).toBe(200);
     const summary = (await client.get(`/api/v1/seasons/${old.id}/summary`)).body.data;
     expect(summary.lots.find((lot: { lotId: string }) => lot.lotId === lotId)).toMatchObject({ stitched: 81 });
     expect(summary.sections.stitching).toMatchObject([{ good: 81 }]);
@@ -535,7 +542,10 @@ describe("seasons", () => {
     expect(ended.status, JSON.stringify(ended.body)).toBe(200);
     const next = await start(client, { name: "Next", startDate: today });
     expect(next.status).toBe(201);
-    await post(client, `/api/v1/packing/entries/${packed.id}/reverse`, { reason: "Correction" }, 200);
+    expect((await client.send("post", `/api/v1/packing/entries/${packed.id}/reverse`, { reason: "Correction" })).status).toBe(409);
+    expect(
+      (await client.send("delete", `/api/v1/packing/entries/${packed.id}`, { currentSeason: true, reason: "Correction" })).status,
+    ).toBe(200);
     const summary = (await client.get(`/api/v1/seasons/${old.id}/summary`)).body.data;
     expect(summary.sections.packing).toMatchObject([{ pieces: 10 }]);
     expect(summary.lots.find((lot: { lotId: string }) => lot.lotId === lotId)).toMatchObject({ packed: 10 });
@@ -789,7 +799,23 @@ describe("seasons", () => {
     });
 
     expect(blocked.status).toBe(409);
-    expect(blocked.body.error.message).toBe("No season is open. Start the next season on the Seasons page first.");
+    // A code of its own, so the web app can offer to start the next season.
+    expect(blocked.body.error).toEqual({
+      code: "SEASON_NOT_OPEN",
+      message: "No season is open. Start the next season on the Seasons page first.",
+    });
+
+    // A date inside the season that just ended says the same: there is no current season to use.
+    const inEnded = await client.send("post", "/api/v1/fabrics/inwards", {
+      fabricName: "Jersey",
+      unit: "KG",
+      inwardDate: daysAgo(20),
+      quantity: 10,
+      rate: 100,
+    });
+
+    expect(inEnded.status).toBe(409);
+    expect(inEnded.body.error.code).toBe("SEASON_NOT_OPEN");
 
     // The next can start on any day (even inside the last season), under a name of its own.
     const list = (await client.get("/api/v1/seasons")).body.data;
@@ -930,6 +956,8 @@ describe("seasons", () => {
       const res = await client.send("post", url, body);
 
       expect(res.status, `${what}: ${JSON.stringify(res.body)}`).toBe(409);
+      // A season is open, so this is a refused date, not a missing season.
+      expect(res.body.error.code, what).toBe("CONFLICT");
       expect(res.body.error.message, what).toMatch(
         /^Summer 2082 is closed, so nothing can be dated .+\. Use a date in the current season; corrections go in today\.$/,
       );

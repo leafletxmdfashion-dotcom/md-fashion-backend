@@ -30,6 +30,55 @@ export function paisaText(paisa: bigint): string {
   return `${sign}${magnitude / 100n}.${String(magnitude % 100n).padStart(2, "0")}`;
 }
 
+/** One person's relative share of a payment: 1 each (equal), hundredths of a percent, or agreed paisa. */
+export interface Weighted {
+  karigarId: string;
+  weight: bigint;
+}
+
+/**
+ * Divides paisa in proportion to the weights. Nothing is lost or invented: the leftover of the
+ * division goes out one paisa at a time, in the order given, to people who have a share.
+ */
+export function splitByWeights(totalPaisa: bigint, members: Weighted[]): Map<string, bigint> {
+  const amounts = new Map(members.map((member) => [member.karigarId, 0n]));
+  const totalWeight = members.reduce((sum, member) => sum + member.weight, 0n);
+
+  if (totalWeight === 0n) return amounts;
+
+  let given = 0n;
+
+  for (const member of members) {
+    const amount = (totalPaisa * member.weight) / totalWeight;
+
+    given += amount;
+    amounts.set(member.karigarId, amount);
+  }
+
+  for (let index = 0; given < totalPaisa; index = (index + 1) % members.length) {
+    const member = members[index]!;
+
+    if (member.weight === 0n) continue;
+
+    amounts.set(member.karigarId, amounts.get(member.karigarId)! + 1n);
+    given += 1n;
+  }
+
+  return amounts;
+}
+
+/**
+ * What each person is owed more (or less, negative) when the rate of already paid pieces changes:
+ * their share of the pay at the new rate minus their share at the old one. Worked out from the two
+ * full splits, so after any number of changes each person holds exactly their share at the last rate.
+ */
+export function rateDelta(pieces: number, oldRate: string, newRate: string, members: Weighted[]): Map<string, bigint> {
+  const before = splitByWeights(BigInt(pieces) * toPaisa(oldRate), members);
+  const after = splitByWeights(BigInt(pieces) * toPaisa(newRate), members);
+
+  return new Map(members.map((member) => [member.karigarId, after.get(member.karigarId)! - before.get(member.karigarId)!]));
+}
+
 export function splitEarning(totalPaisa: bigint, method: SplitMethod, members: SplitMember[]): SplitResult {
   if (members.length === 0) return { ok: false, message: "The team has no members to pay." };
 
@@ -59,24 +108,11 @@ export function splitEarning(totalPaisa: bigint, method: SplitMethod, members: S
     return { ok: false, message: `Shares add up to ${paisaText(totalWeight)}%; they must make exactly 100%.` };
   }
 
-  let given = 0n;
-
-  members.forEach((member, index) => {
-    const amount = (totalPaisa * weights[index]!) / totalWeight;
-
-    given += amount;
-    amounts.set(member.karigarId, amount);
-  });
-
-  // Hand out the leftover paisa one by one, to members who have a share.
-  for (let index = 0; given < totalPaisa; index = (index + 1) % members.length) {
-    if (weights[index]! === 0n) continue;
-
-    const id = members[index]!.karigarId;
-
-    amounts.set(id, amounts.get(id)! + 1n);
-    given += 1n;
-  }
-
-  return { ok: true, amounts };
+  return {
+    ok: true,
+    amounts: splitByWeights(
+      totalPaisa,
+      members.map((member, index) => ({ karigarId: member.karigarId, weight: weights[index]! })),
+    ),
+  };
 }

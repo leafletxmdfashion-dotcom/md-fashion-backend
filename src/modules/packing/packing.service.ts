@@ -7,10 +7,13 @@ import { activeAtSeason, rateAtSeason } from "../../lib/season-query";
 import { recordAudit } from "../audit/audit.service";
 import { assertLotOpenForWork } from "../costing/costing";
 import { postableDate } from "../seasons/seasons";
+import { seasonEnded, type RemoveContext } from "../corrections/registry";
 import type { AuthContext, ClientMeta } from "../sessions/session.types";
 import { postRateDifference, rateHistory } from "../stitching/rate-change";
 import type { SetRateInput } from "../stitching/stitching.schema";
-import { paisaText, splitEarning, toPaisa, type SplitMember } from "../stitching/stitching.split";
+import { paisaText, splitByWeights, splitEarning, toPaisa, type SplitMember } from "../stitching/stitching.split";
+import { lockEligibleWorker } from "../karigars/season-roster";
+import { lockActiveTeamRosters } from "../teams/team-roster";
 import { ENTRY_COLUMNS, LINE_COLUMNS, type EntryListQuery, type LineListQuery, type PackInput } from "./packing.schema";
 
 // Packing: Good pieces from stitching (receipt Good + recovered rework) wait to be packed
@@ -88,7 +91,10 @@ async function lockLot(tx: Tx, lotId: string) {
   return lot;
 }
 
-/** Who packed an entry: its packing team, or (older entries) one person. */
+/** What an entry packed without a paid assignee shows where the packer's name would be. */
+export const NO_PACKING_PAY = "No packing pay";
+
+/** Who packed an entry: its packing team, one person, or nobody paid (packed without packing pay). */
 function packedBy(row: {
   team_id: string | null;
   team_name: string | null;
@@ -97,8 +103,13 @@ function packedBy(row: {
 }) {
   return row.team_id
     ? { kind: "TEAM" as const, id: row.team_id, name: row.team_name ?? "" }
-    : { kind: "PERSON" as const, id: row.packer_id ?? "", name: row.packer_name ?? "" };
+    : row.packer_id
+      ? { kind: "PERSON" as const, id: row.packer_id, name: row.packer_name ?? "" }
+      : { kind: "NONE" as const, id: null, name: NO_PACKING_PAY };
 }
+
+/** Waiting for a rate: only an entry somebody is to be paid for. */
+const RATE_PENDING = Prisma.sql`rate IS NULL AND pay_mode = 'ASSIGNED' AND status = 'POSTED'`;
 
 /** Entries a person packed alone or as a member of the packing team. */
 const byPerson = (id: string) =>
@@ -201,7 +212,7 @@ export const packingService = {
     if (query.search) {
       const pattern = contains(query.search);
 
-      clauses.push(Prisma.sql`(l.search_text LIKE ${pattern} OR lower(COALESCE(e.team_name, e.packer_name)) LIKE ${pattern}
+      clauses.push(Prisma.sql`(l.search_text LIKE ${pattern} OR lower(COALESCE(e.team_name, e.packer_name, 'No packing pay')) LIKE ${pattern}
         OR e.number = ${numberOf(query.search)}::int)`);
     }
 
@@ -211,7 +222,12 @@ export const packingService = {
 
     if (query.teamId) clauses.push(Prisma.sql`e.team_id = ${query.teamId}::uuid`);
 
-    if (query.ratePending) clauses.push(Prisma.sql`e.period_rate IS NULL AND e.period_status = 'POSTED'`);
+    if (query.ratePending) {
+      clauses.push(Prisma.sql`e.period_rate IS NULL AND e.pay_mode = 'ASSIGNED' AND e.period_status = 'POSTED'`);
+    }
+
+    // The list is the live packing; deleted entries show only when the Status filter asks for them.
+    if (!query.status) clauses.push(Prisma.sql`e.period_status <> 'REVERSED'`);
 
     const filter = where(clauses);
     const from = Prisma.sql`FROM (SELECT source.*, ${rateAtSeason("source", "PACKING_ENTRY", seasonId)} AS period_rate,
@@ -232,6 +248,7 @@ export const packingService = {
           packer_name: string | null;
           team_id: string | null;
           team_name: string | null;
+          pay_mode: "ASSIGNED" | "UNASSIGNED";
           pieces: number;
           rate: string | null;
           earning: string;
@@ -241,7 +258,7 @@ export const packingService = {
         SELECT e.id, e.number, e.pack_date::text AS pack_date,
                CASE WHEN ${activeAtSeason("e.reversed_at", seasonId)} THEN 'POSTED' ELSE 'REVERSED' END AS status,
                l.id AS lot_id, l.lot_number, l.article_name,
-               e.packer_id, e.packer_name, e.team_id, e.team_name, e.pieces, e.period_rate::text AS rate,
+               e.packer_id, e.packer_name, e.team_id, e.team_name, e.pay_mode, e.pieces, e.period_rate::text AS rate,
                COALESCE(e.period_rate * e.pieces, 0)::text AS earning,
                (SELECT string_agg(pl.size_label || ' ' || pl.quantity, ' · ' ORDER BY pl.position)
                 FROM packing_lines pl WHERE pl.entry_id = e.id) AS sizes
@@ -253,7 +270,7 @@ export const packingService = {
         ${from} ${filter}`,
       // Whatever the filters: posted entries whose rate is still to be set.
       prisma.$queryRaw<{ count: number }[]>`
-        SELECT count(*)::int AS count FROM packing_entries WHERE rate IS NULL AND status = 'POSTED'`,
+        SELECT count(*)::int AS count FROM packing_entries WHERE ${RATE_PENDING}`,
     ]);
 
     return {
@@ -264,10 +281,11 @@ export const packingService = {
         status: row.status,
         lot: { id: row.lot_id, lotNumber: row.lot_number, articleName: row.article_name },
         packedBy: packedBy(row),
+        payMode: row.pay_mode,
         pieces: row.pieces,
         sizes: row.sizes,
         rate: showMoney && row.rate !== null ? Number(row.rate).toFixed(2) : null,
-        ratePending: row.rate === null,
+        ratePending: row.pay_mode === "ASSIGNED" && row.rate === null,
         earning: showMoney ? Number(row.earning).toFixed(2) : null,
       })),
       total: summary!.total,
@@ -288,7 +306,7 @@ export const packingService = {
     if (query.search) {
       const pattern = contains(query.search);
 
-      clauses.push(Prisma.sql`(l.search_text LIKE ${pattern} OR lower(COALESCE(e.team_name, e.packer_name)) LIKE ${pattern}
+      clauses.push(Prisma.sql`(l.search_text LIKE ${pattern} OR lower(COALESCE(e.team_name, e.packer_name, 'No packing pay')) LIKE ${pattern}
         OR lower(pl.size_label) = ${query.search.toLowerCase()})`);
     }
 
@@ -349,7 +367,8 @@ export const packingService = {
    * items and pay in a date range (all time by default).
    */
   async staff(range: { dateFrom?: string | undefined; dateTo?: string | undefined; seasonId?: string | undefined }, showMoney: boolean) {
-    const clauses = [activeAtSeason("e.reversed_at", range.seasonId)];
+    // Productivity is about people: pieces packed without a paid assignee belong to nobody.
+    const clauses = [activeAtSeason("e.reversed_at", range.seasonId), Prisma.sql`e.pay_mode = 'ASSIGNED'`];
 
     if (range.seasonId) clauses.push(Prisma.sql`e.season_id = ${range.seasonId}::uuid`);
 
@@ -457,9 +476,11 @@ export const packingService = {
       }),
       /** The team as it was when packed, each with their equal share of the pay (money only). */
       members: members.map((member) => ({ ...member, earning: shares?.get(member.karigarId) ?? null })),
+      /** ASSIGNED: a team or person is paid (the rate may be pending). UNASSIGNED: no packing pay. */
+      payMode: entry.payMode as "ASSIGNED" | "UNASSIGNED",
       pieces: entry.pieces,
       rate: showMoney && effectiveRate !== null ? new Prisma.Decimal(effectiveRate).toFixed(2) : null,
-      ratePending: effectiveRate === null,
+      ratePending: entry.payMode === "ASSIGNED" && effectiveRate === null,
       rateChanges,
       earning: showMoney ? earning : null,
       notes: entry.notes,
@@ -481,34 +502,28 @@ export const packingService = {
       let team: { id: string; name: string } | null = null;
       let members: { id: string; name: string }[];
 
-      if (input.teamId) {
-        // Locks the team so its members cannot change while the earning is split over them.
-        const [found] = await tx.$queryRaw<{ id: string; name: string; kind: string; active: boolean }[]>`
-          SELECT id, name, kind, active FROM jogadi_teams WHERE id = ${input.teamId}::uuid FOR SHARE`;
+      if (input.payMode === "UNASSIGNED") {
+        // Packed without packing pay: the pieces move, nobody earns.
+        members = [];
+      } else if (input.teamId) {
+        const [found] = await lockActiveTeamRosters(tx, [input.teamId], "PACKING");
 
-        if (!found || found.kind !== "PACKING" || !found.active) {
+        if (!found) {
           throw fieldError("teamId", "Choose an active packing team.");
         }
 
         team = found;
         // By name, as the entry shows them: the leftover paisa of an equal split goes in this order.
-        members = await tx.$queryRaw<{ id: string; name: string }[]>`
-          SELECT k.id, k.name FROM jogadi_members m JOIN karigars k ON k.id = m.karigar_id
-          WHERE m.team_id = ${found.id}::uuid AND m.left_at IS NULL ORDER BY k.name, k.number`;
+        members = found.members;
 
         if (members.length === 0) {
-          throw fieldError("teamId", `${found.name} has no members. Add them in Teams.`);
+          throw fieldError("teamId", `${found.name} has no active members. Add active members in Teams.`);
         }
       } else {
         // One person packing on their own: no team needed.
-        const packer = await tx.karigar.findUnique({
-          where: { id: input.packerId! },
-          select: { id: true, name: true, active: true },
-        });
-
-        if (!packer?.active) throw fieldError("teamId", "Choose an active packing team or person.");
-
-        members = [{ id: packer.id, name: packer.name }];
+        members = [
+          await lockEligibleWorker(tx, "PACKING", input.packerId!, "teamId", "Choose an active packing team or person."),
+        ];
       }
 
       const balances = await packingBalance(tx, lot.id);
@@ -534,14 +549,11 @@ export const packingService = {
       const pieces = lines.reduce((sum, line) => sum + line.quantity, 0);
       // Rate pending: the pieces go to the godown now, the pay is posted when the rate is set.
       const earning = input.rate === null ? 0n : BigInt(pieces) * toPaisa(input.rate);
-      const split = splitEarning(
+      const amounts = splitByWeights(
         earning,
-        "EQUAL",
-        members.map((member) => ({ karigarId: member.id })),
+        members.map((member) => ({ karigarId: member.id, weight: 1n })),
       );
-
-      // SAFETY: an equal split over at least one member always succeeds.
-      if (!split.ok) throw errors.conflict(split.message);
+      const solo = team ? null : (members[0] ?? null);
 
       const date = new Date(input.packDate);
 
@@ -550,8 +562,9 @@ export const packingService = {
           lotId: lot.id,
           teamId: team?.id ?? null,
           teamName: team?.name ?? null,
-          packerId: team ? null : members[0]!.id,
-          packerName: team ? null : members[0]!.name,
+          packerId: solo?.id ?? null,
+          packerName: solo?.name ?? null,
+          payMode: input.payMode,
           packDate: date,
           pieces,
           rate: input.rate,
@@ -567,15 +580,19 @@ export const packingService = {
               })),
             },
           },
-          members: {
-            createMany: { data: members.map((member) => ({ karigarId: member.id, karigarName: member.name })) },
-          },
+          ...(members.length > 0
+            ? {
+                members: {
+                  createMany: { data: members.map((member) => ({ karigarId: member.id, karigarName: member.name })) },
+                },
+              }
+            : {}),
         },
         select: { id: true, number: true },
       });
 
-      const description = `Packing ${packingNumber(entry.number)} · ${lot.lot_number} · ${pcs(pieces)} · ${team?.name ?? members[0]!.name}`;
-      const paid = members.filter((member) => split.amounts.get(member.id)! > 0n);
+      const description = `Packing ${packingNumber(entry.number)} · ${lot.lot_number} · ${pcs(pieces)} · ${team?.name ?? solo?.name ?? NO_PACKING_PAY}`;
+      const paid = members.filter((member) => amounts.get(member.id)! > 0n);
 
       if (paid.length > 0) {
         await tx.karigarLedgerEntry.createMany({
@@ -587,7 +604,7 @@ export const packingService = {
             quantity: pieces,
             // SAFETY: only reached with pay to post, which needs a rate.
             rate: input.rate!,
-            amount: paisaText(split.amounts.get(member.id)!),
+            amount: paisaText(amounts.get(member.id)!),
             sourceType: "PACKING",
             sourceId: entry.id,
             description,
@@ -630,8 +647,9 @@ export const packingService = {
         metadata: {
           entryId: entry.id,
           lotId: lot.id,
+          payMode: input.payMode,
           teamId: team?.id ?? null,
-          packerId: team ? null : members[0]!.id,
+          packerId: solo?.id ?? null,
           members: members.length,
           pieces,
         },
@@ -655,14 +673,28 @@ export const packingService = {
     await transaction(async (tx) => {
       const lot = await lockLot(tx, found.lotId);
       const [entry] = await tx.$queryRaw<
-        { number: number; status: string; rate: string | null; pieces: number; pack_date: Date; who: string }[]
+        {
+          number: number;
+          status: string;
+          rate: string | null;
+          pieces: number;
+          pack_date: Date;
+          who: string;
+          pay_mode: string;
+        }[]
       >`
-        SELECT number, status, rate::text AS rate, pieces, pack_date, COALESCE(team_name, packer_name) AS who
+        SELECT number, status, rate::text AS rate, pieces, pack_date, COALESCE(team_name, packer_name) AS who, pay_mode
         FROM packing_entries WHERE id = ${id}::uuid FOR UPDATE`;
 
       if (!entry) throw errors.notFound("Packing entry");
 
       if (entry.status === "REVERSED") throw errors.conflict(`${packingNumber(entry.number)} has been reversed.`);
+
+      if (entry.pay_mode !== "ASSIGNED") {
+        throw errors.conflict(
+          `${packingNumber(entry.number)} was packed without packing pay, so it has no rate. To pay someone for it, delete it and pack again with a team or person.`,
+        );
+      }
 
       const rate = input.rate.toFixed(2);
 
@@ -750,119 +782,7 @@ export const packingService = {
 
     if (!found) throw errors.notFound("Packing entry");
 
-    await transaction(async (tx) => {
-      const lot = await lockLot(tx, found.lotId);
-      const [entry] = await tx.$queryRaw<{ number: number; status: string; rate: string | null; pieces: number }[]>`
-        SELECT number, status, rate::text AS rate, pieces FROM packing_entries WHERE id = ${id}::uuid FOR UPDATE`;
-
-      if (!entry) throw errors.notFound("Packing entry");
-
-      if (entry.status === "REVERSED")
-        throw errors.conflict(`${packingNumber(entry.number)} has already been reversed.`);
-
-      const lines = await tx.packingLine.findMany({ where: { entryId: id }, orderBy: { position: "asc" } });
-
-      const stock = await tx.$queryRaw<{ size_label: string; balance: number }[]>`
-        SELECT size_label, balance FROM godown_stock
-        WHERE article_id = ${lot.article_id}::uuid AND size_label IN (${Prisma.join(lines.map((line) => line.sizeLabel))})
-        FOR UPDATE`;
-
-      for (const line of lines) {
-        const balance = stock.find((row) => row.size_label === line.sizeLabel)?.balance ?? 0;
-
-        if (balance < line.quantity) {
-          throw errors.conflict(
-            `Only ${pcs(balance)} of ${lot.article_name} ${line.sizeLabel} are left in the godown; the rest has gone out. Reverse the dispatch first.`,
-          );
-        }
-      }
-
-      const date = new Date(factoryToday());
-
-      await tx.godownMovement.createMany({
-        data: lines.map((line) => ({
-          articleId: lot.article_id,
-          sizeLabel: line.sizeLabel,
-          movementDate: date,
-          type: "PACKING_REVERSAL",
-          qtyOut: line.quantity,
-          lotId: lot.id,
-          packingEntryId: id,
-          reason,
-          createdById: actor.user.id,
-        })),
-      });
-
-      // If the rate changed after this entry was paid, take back that difference too.
-      if (entry.rate !== null) {
-        const paidAt = await tx.lotCost.findFirst({
-          where: { sourceId: id, kind: "PACKING_LABOUR", reversalOfId: null },
-          select: { rate: true },
-        });
-        const paidRate = paidAt ? paidAt.rate.toFixed(2) : "0.00";
-
-        if (paidRate !== entry.rate) {
-          await postRateDifference(tx, actor, {
-            sourceType: "PACKING_ENTRY",
-            sourceId: id,
-            lotId: lot.id,
-            oldRate: entry.rate,
-            newRate: paidRate,
-            pieces: entry.pieces,
-            members: await entryMembers(tx, id),
-            method: "EQUAL",
-            costKind: "PACKING_LABOUR",
-            label: `${packingNumber(entry.number)} · ${lot.lot_number}`,
-            reason: `Reversed: ${reason}`.slice(0, 300),
-          });
-        }
-      }
-
-      const [earnings, costs] = await Promise.all([
-        tx.karigarLedgerEntry.findMany({ where: { sourceType: "PACKING", sourceId: id, type: "EARNING" } }),
-        tx.lotCost.findMany({ where: { sourceId: id, kind: "PACKING_LABOUR", reversalOfId: null } }),
-      ]);
-
-      if (earnings.length > 0) {
-        await tx.karigarLedgerEntry.createMany({
-          data: earnings.map((earning) => ({
-            karigarId: earning.karigarId,
-            entryDate: date,
-            type: "EARNING_REVERSAL",
-            payMode: earning.payMode,
-            quantity: earning.quantity.negated(),
-            rate: earning.rate,
-            amount: earning.amount.negated(),
-            sourceType: "PACKING",
-            sourceId: id,
-            description: `${earning.description} · reversed: ${reason}`.slice(0, 500),
-            createdById: actor.user.id,
-          })),
-        });
-      }
-
-      if (costs.length > 0) {
-        await tx.lotCost.createMany({
-          data: costs.map((cost) => ({
-            lotId: cost.lotId,
-            sourceId: id,
-            kind: cost.kind,
-            entryDate: date,
-            quantity: cost.quantity.negated(),
-            rate: cost.rate,
-            amount: cost.amount.negated(),
-            reversalOfId: cost.id,
-            createdById: actor.user.id,
-          })),
-        });
-      }
-
-      await tx.packingEntry.update({
-        where: { id },
-        data: { status: "REVERSED", reversedAt: new Date(), reversedById: actor.user.id, reversalReason: reason },
-      });
-      await recordAudit(tx, { type: "PACKING_REVERSED", ...audit(actor, meta), metadata: { entryId: id, reason } });
-    });
+    await transaction((tx) => removeEntry(tx, actor, id, reason, { chainId: null, meta }));
 
     return this.getEntry(id, actor.user.permissions.has("costing.view"));
   },
@@ -885,4 +805,136 @@ function equalShares(earning: string, members: { karigarId: string }[]): Map<str
   const split = splitEarning(toPaisa(earning), "EQUAL", members);
 
   return new Map(split.ok ? [...split.amounts].map(([id, paisa]) => [id, paisaText(paisa)]) : []);
+}
+
+/** Deletes a packing entry inside the caller's transaction: pieces leave the godown and wait to be packed again; any pay is taken back. */
+export async function removeEntry(
+  tx: Tx,
+  actor: AuthContext,
+  id: string,
+  reason: string,
+  ctx: RemoveContext,
+): Promise<void> {
+  const { meta } = ctx;
+
+  // The legacy Reverse routes land here too: a closed record is only ever corrected on request.
+  if (!ctx.seasonCorrection) {
+    const ended = await seasonEnded(tx, "packing_entries", id);
+
+    if (ended) throw errors.conflict(ended);
+  }
+  const found = await tx.packingEntry.findUnique({ where: { id }, select: { lotId: true } });
+
+  if (!found) throw errors.notFound("Packing entry");
+  const lot = await lockLot(tx, found.lotId);
+  const [entry] = await tx.$queryRaw<{ number: number; status: string; rate: string | null; pieces: number }[]>`
+    SELECT number, status, rate::text AS rate, pieces FROM packing_entries WHERE id = ${id}::uuid FOR UPDATE`;
+
+  if (!entry) throw errors.notFound("Packing entry");
+
+  if (entry.status === "REVERSED")
+    throw errors.conflict(`${packingNumber(entry.number)} has already been reversed.`);
+
+  const lines = await tx.packingLine.findMany({ where: { entryId: id }, orderBy: { position: "asc" } });
+
+  const stock = await tx.$queryRaw<{ size_label: string; balance: number }[]>`
+    SELECT size_label, balance FROM godown_stock
+    WHERE article_id = ${lot.article_id}::uuid AND size_label IN (${Prisma.join(lines.map((line) => line.sizeLabel))})
+    FOR UPDATE`;
+
+  for (const line of lines) {
+    const balance = stock.find((row) => row.size_label === line.sizeLabel)?.balance ?? 0;
+
+    if (balance < line.quantity) {
+      throw errors.conflict(
+        `Only ${pcs(balance)} of ${lot.article_name} ${line.sizeLabel} are left in the godown; the rest has gone out. Reverse the dispatch first.`,
+      );
+    }
+  }
+
+  const date = new Date(factoryToday());
+
+  await tx.godownMovement.createMany({
+    data: lines.map((line) => ({
+      articleId: lot.article_id,
+      sizeLabel: line.sizeLabel,
+      movementDate: date,
+      type: "PACKING_REVERSAL",
+      qtyOut: line.quantity,
+      lotId: lot.id,
+      packingEntryId: id,
+      reason,
+      createdById: actor.user.id,
+    })),
+  });
+
+  // If the rate changed after this entry was paid, take back that difference too.
+  if (entry.rate !== null) {
+    const paidAt = await tx.lotCost.findFirst({
+      where: { sourceId: id, kind: "PACKING_LABOUR", reversalOfId: null },
+      select: { rate: true },
+    });
+    const paidRate = paidAt ? paidAt.rate.toFixed(2) : "0.00";
+
+    if (paidRate !== entry.rate) {
+      await postRateDifference(tx, actor, {
+        sourceType: "PACKING_ENTRY",
+        sourceId: id,
+        lotId: lot.id,
+        oldRate: entry.rate,
+        newRate: paidRate,
+        pieces: entry.pieces,
+        members: await entryMembers(tx, id),
+        method: "EQUAL",
+        costKind: "PACKING_LABOUR",
+        label: `${packingNumber(entry.number)} · ${lot.lot_number}`,
+        reason: `Reversed: ${reason}`.slice(0, 300),
+      });
+    }
+  }
+
+  const [earnings, costs] = await Promise.all([
+    tx.karigarLedgerEntry.findMany({ where: { sourceType: "PACKING", sourceId: id, type: "EARNING" } }),
+    tx.lotCost.findMany({ where: { sourceId: id, kind: "PACKING_LABOUR", reversalOfId: null } }),
+  ]);
+
+  if (earnings.length > 0) {
+    await tx.karigarLedgerEntry.createMany({
+      data: earnings.map((earning) => ({
+        karigarId: earning.karigarId,
+        entryDate: date,
+        type: "EARNING_REVERSAL",
+        payMode: earning.payMode,
+        quantity: earning.quantity.negated(),
+        rate: earning.rate,
+        amount: earning.amount.negated(),
+        sourceType: "PACKING",
+        sourceId: id,
+        description: `${earning.description} · reversed: ${reason}`.slice(0, 500),
+        createdById: actor.user.id,
+      })),
+    });
+  }
+
+  if (costs.length > 0) {
+    await tx.lotCost.createMany({
+      data: costs.map((cost) => ({
+        lotId: cost.lotId,
+        sourceId: id,
+        kind: cost.kind,
+        entryDate: date,
+        quantity: cost.quantity.negated(),
+        rate: cost.rate,
+        amount: cost.amount.negated(),
+        reversalOfId: cost.id,
+        createdById: actor.user.id,
+      })),
+    });
+  }
+
+  await tx.packingEntry.update({
+    where: { id },
+    data: { status: "REVERSED", reversedAt: new Date(), reversedById: actor.user.id, reversalReason: reason },
+  });
+  await recordAudit(tx, { type: "PACKING_REVERSED", ...audit(actor, meta), metadata: { entryId: id, reason, chainId: ctx.chainId } });
 }

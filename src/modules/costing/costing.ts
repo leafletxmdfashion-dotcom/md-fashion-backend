@@ -430,7 +430,7 @@ async function lines(lotId: string, seasonId?: string) {
            u.name AS created_by, c.created_at,
            b.number AS batch_number, sr.number AS receipt_number, si.team_name AS receipt_team,
            ri.number AS rework_number, pe.number AS packing_number,
-           COALESCE(pe.team_name, pe.packer_name) AS packing_who, (rc.id IS NOT NULL) AS rate_change,
+           COALESCE(pe.team_name, pe.packer_name, 'No packing pay') AS packing_who, (rc.id IS NOT NULL) AS rate_change,
            o.note AS original_note
     FROM lot_costs c
     JOIN users u ON u.id = c.created_by
@@ -499,7 +499,7 @@ export async function completionOf(db: Db, lotId: string) {
       COALESCE((SELECT sum(quantity - recovered - failed) FROM rework_items
                 WHERE lot_id = l.id AND status NOT IN ('COMPLETED', 'FAILED', 'CANCELLED')), 0)::int AS rework,
       (SELECT count(*) FROM stitching_issues WHERE lot_id = l.id AND status = 'POSTED' AND rate IS NULL)::int AS stitch_rates,
-      (SELECT count(*) FROM packing_entries WHERE lot_id = l.id AND status = 'POSTED' AND rate IS NULL)::int AS pack_rates,
+      (SELECT count(*) FROM packing_entries WHERE lot_id = l.id AND status = 'POSTED' AND pay_mode = 'ASSIGNED' AND rate IS NULL)::int AS pack_rates,
       (SELECT count(*) FROM cutting_batches b WHERE b.lot_id = l.id AND b.status = 'FINALIZED' AND b.season_pay AND b.total_accepted_pieces > 0
          AND b.season_id IS NOT NULL
          AND NOT EXISTS (SELECT 1 FROM lot_costs c WHERE c.batch_id = b.id AND c.kind = 'CUTTING_LABOUR'

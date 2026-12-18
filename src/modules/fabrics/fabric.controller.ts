@@ -2,12 +2,15 @@ import type { Request, RequestHandler } from "express";
 import { z } from "zod";
 
 import { errors } from "../../lib/errors";
+import { correctionService } from "../corrections/corrections";
 import { can, clientMeta } from "../../lib/request";
 import { allRows, docNumber, sendCsv } from "../../lib/csv-export";
 import {
   addBillSchema,
   adjustmentSchema,
+  createFabricSchema,
   createInwardSchema,
+  fabricOptionsQuerySchema,
   fabricListQuerySchema,
   idParamsSchema,
   inwardListQuerySchema,
@@ -65,8 +68,14 @@ export const fabricController = {
     });
   }) satisfies RequestHandler,
 
-  options: (async (_req, res) => {
-    res.json({ success: true, data: { fabrics: await fabricService.options() } });
+  options: (async (req, res) => {
+    res.json({ success: true, data: { fabrics: await fabricService.options(fabricOptionsQuerySchema.parse(req.query)) } });
+  }) satisfies RequestHandler,
+
+  create: (async (req, res) => {
+    const data = await fabricService.createMaster(actorOf(req), createFabricSchema.parse(req.body), clientMeta(req));
+
+    res.status(data.existing ? 200 : 201).json({ success: true, data });
   }) satisfies RequestHandler,
 
   get: (async (req, res) => {
@@ -198,8 +207,14 @@ export const fabricController = {
   }) satisfies RequestHandler,
 
   deleteInward: (async (req, res) => {
-    const { reason } = deleteInwardSchema.parse(req.body ?? {});
-    await inwardService.remove(actorOf(req), idOf(req), reason, clientMeta(req));
+    const { reason, currentSeason } = deleteInwardSchema.parse(req.body ?? {});
+
+    // "Correct in current season" goes through the corrections engine (reason, open season, permission).
+    if (currentSeason) {
+      await correctionService.remove(actorOf(req), "inward", idOf(req), reason, clientMeta(req), { currentSeason });
+    } else {
+      await inwardService.remove(actorOf(req), idOf(req), reason, clientMeta(req));
+    }
     res.json({ success: true, data: null });
   }) satisfies RequestHandler,
 

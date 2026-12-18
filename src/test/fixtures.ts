@@ -1,8 +1,9 @@
+import { factoryToday } from "../lib/business-date";
 import { expect } from "vitest";
 
 import { createUser, loggedInClient, type TestClient } from "./helpers";
 
-export const today = new Date().toISOString().slice(0, 10);
+export const today = factoryToday();
 
 /** A packing team of the given people (made by name); returns its id. */
 export async function packingTeam(owner: TestClient, name: string, members: string[]): Promise<string> {

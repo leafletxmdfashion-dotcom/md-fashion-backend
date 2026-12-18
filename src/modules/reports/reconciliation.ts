@@ -1,4 +1,5 @@
 import { prisma, Prisma } from "../../db/prisma";
+import { liveOffcut } from "../wastage/source-ref";
 
 // Closed-loop checks: the business runs as one loop (fabric → cutting → wastage → stitching →
 // rework/reject → packing → godown ← imports → dispatch) and money follows every step. Each check
@@ -151,6 +152,77 @@ const CHECKS: Check[] = [
                + (SELECT COALESCE(sum(recovered), 0) FROM rework_items WHERE lot_id = l.id AND status <> 'CANCELLED'))::text AS expected,
              (SELECT COALESCE(sum(pieces), 0) FROM packing_entries WHERE lot_id = l.id AND status = 'POSTED')::text AS actual
       FROM production_lots l`,
+  },
+  {
+    key: "stitch-source-outputs",
+    area: "Pieces",
+    check: "Pieces issues hold from each cut output ≤ what has left that output",
+    unit: "pcs",
+    op: "atMost",
+    tolerance: 0,
+    sql: Prisma.sql`
+      SELECT 'CUT-' || lpad(b.number::text, 4, '0') || ' ' || o.colour_name || ' ' || o.size_label AS label,
+             (o.accepted_quantity - o.available_for_stitching)::text AS expected,
+             COALESCE((SELECT sum(a.quantity) FROM stitching_issue_allocations a
+                       JOIN stitching_issue_lines l ON l.id = a.issue_line_id
+                       JOIN stitching_issues i ON i.id = l.issue_id AND i.status = 'POSTED'
+                       WHERE a.cutting_output_id = o.id), 0)::text AS actual
+      FROM cutting_outputs o JOIN cutting_batches b ON b.id = o.batch_id AND b.status = 'FINALIZED'`,
+  },
+  {
+    key: "stitch-source-lines",
+    area: "Pieces",
+    check: "Each issue line's recorded cut sources ≤ its pieces",
+    unit: "pcs",
+    op: "atMost",
+    tolerance: 0,
+    sql: Prisma.sql`
+      SELECT 'SI-' || lpad(i.number::text, 4, '0') || ' ' || l.size_label AS label,
+             l.quantity::text AS expected,
+             COALESCE((SELECT sum(a.quantity) FROM stitching_issue_allocations a WHERE a.issue_line_id = l.id), 0)::text AS actual
+      FROM stitching_issue_lines l JOIN stitching_issues i ON i.id = l.issue_id AND i.status = 'POSTED'`,
+  },
+  {
+    key: "one-live-version",
+    area: "Pieces",
+    check: "An edited record counts once: at most one live version per number",
+    unit: "pcs",
+    op: "atMost",
+    tolerance: 0,
+    sql: Prisma.sql`
+      SELECT v.label, '1' AS expected, v.live::text AS actual FROM (
+        SELECT 'FI-' || number AS label, count(*) FILTER (WHERE reversed_at IS NULL) AS live FROM fabric_inwards GROUP BY number
+        UNION ALL
+        SELECT 'CUT-' || number, count(*) FILTER (WHERE reversed_at IS NULL) FROM cutting_batches GROUP BY number
+        UNION ALL
+        SELECT 'SR-' || number, count(*) FILTER (WHERE reversed_at IS NULL) FROM stitching_receipts GROUP BY number
+        UNION ALL
+        SELECT 'DSP-' || number, count(*) FILTER (WHERE reversed_at IS NULL) FROM dispatches GROUP BY number
+        UNION ALL
+        SELECT 'IMP-' || number, count(*) FILTER (WHERE reversed_at IS NULL) FROM vendor_imports GROUP BY number
+      ) v`,
+  },
+  {
+    key: "wastage-lineage",
+    area: "Pieces",
+    check: "Work made from wastage moved no fabric, and the offcut it names still stands",
+    unit: "pcs",
+    op: "equal",
+    tolerance: 0,
+    // Every live cutting and wastage entry is listed; the count is what is wrong with it (0 = fine).
+    sql: Prisma.sql`
+      SELECT 'CUT-' || lpad(b.number::text, 4, '0') AS label, '0' AS expected,
+             (CASE WHEN b.origin = 'WASTAGE'
+                THEN (SELECT count(*) FROM cutting_movements own WHERE own.batch_id = b.id)
+                   + (SELECT count(*) FROM cutting_movements m JOIN cutting_batches o ON o.id = m.batch_id
+                      WHERE m.id = b.wastage_movement_id AND NOT ${liveOffcut("m", "o")})
+                ELSE 0 END)::text AS actual
+      FROM cutting_batches b WHERE b.status = 'FINALIZED'
+      UNION ALL
+      SELECT 'W-' || lpad(e.number::text, 4, '0'), '0',
+             (SELECT count(*) FROM cutting_movements m JOIN cutting_batches o ON o.id = m.batch_id
+              WHERE m.id = e.source_movement_id AND NOT ${liveOffcut("m", "o")})::text
+      FROM wastage_entries e WHERE e.reversed_at IS NULL`,
   },
   {
     key: "packing-lines",

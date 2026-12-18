@@ -300,7 +300,7 @@ const REPORTS: Report[] = [
         await prisma.$queryRaw<Row[]>`
           WITH receipts AS (
             SELECT r.id, COALESCE(r.good * (${rateAtSeason("i", "STITCHING_ISSUE", filters.seasonId)}), 0) AS earning,
-                   COALESCE(i.team_id, i.karigar_id) AS holder_id, i.team_name
+                   COALESCE(i.team_id, i.karigar_id, i.id) AS holder_id, i.team_name
             FROM stitching_receipts r JOIN stitching_issues i ON i.id = r.issue_id
             WHERE ${activeAtSeason("r.reversed_at", filters.seasonId)} AND ${range("r.receipt_date", filters)} ${lotFilter("r.lot_id", filters)}
           )

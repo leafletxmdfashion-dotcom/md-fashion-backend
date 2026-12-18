@@ -1,5 +1,5 @@
 import type { Db } from "../../db/prisma";
-import { cutNumber } from "../cutting/cutting.repository";
+import { batchRef } from "../cutting/cutting.corrections";
 import type { RecordRef } from "../corrections/registry";
 
 /** One fabric movement as it moves stock: quantity in thousandths, + in / − out. */
@@ -90,14 +90,7 @@ export async function stockBlockers(
   const found = await tx.$queryRaw<{ id: string; number: number; lot_number: string; created_at: Date }[]>`
     SELECT b.id, b.number, l.lot_number, b.created_at FROM cutting_batches b JOIN production_lots l ON l.id = b.lot_id
     WHERE b.id = ANY(${batches}::uuid[])`;
-  const blockers = found.map((batch) => ({
-    kind: "cuttingBatch",
-    id: batch.id,
-    number: cutNumber(batch.number),
-    label: `Cutting ${cutNumber(batch.number)} · ${batch.lot_number}`,
-    href: `/cutting/${batch.id}`,
-    postedAt: batch.created_at,
-  }));
+  const blockers = found.map((batch) => batchRef(batch));
 
   return { blockers, covered };
 }

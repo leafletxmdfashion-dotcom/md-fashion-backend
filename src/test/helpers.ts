@@ -79,9 +79,18 @@ export class TestClient {
     return this.agent.get(url);
   }
 
-  async send(method: "post" | "patch" | "put" | "delete", url: string, body?: object) {
+  async send(
+    method: "post" | "patch" | "put" | "delete",
+    url: string,
+    body?: object,
+    headers: Record<string, string> = {},
+  ) {
     const token = await this.csrf();
-    const res = await this.agent[method](url).set("Origin", ORIGIN).set("X-CSRF-Token", token).send(body);
+    const res = await this.agent[method](url)
+      .set("Origin", ORIGIN)
+      .set("X-CSRF-Token", token)
+      .set(headers)
+      .send(body);
     const rotated = res.headers["x-csrf-token"];
     if (typeof rotated === "string") this.csrfToken = rotated;
     return res;
