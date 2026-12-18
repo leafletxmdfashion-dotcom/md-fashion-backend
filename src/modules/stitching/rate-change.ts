@@ -1,7 +1,15 @@
 import { factoryToday } from "../../lib/business-date";
 import { prisma, type Prisma } from "../../db/prisma";
 import type { AuthContext } from "../sessions/session.types";
-import { paisaText, splitEarning, toPaisa, type SplitMember, type SplitMethod } from "./stitching.split";
+import {
+  paisaText,
+  rateDelta,
+  splitEarning,
+  toPaisa,
+  type SplitMember,
+  type SplitMethod,
+  type Weighted,
+} from "./stitching.split";
 
 // A rate per piece that changes after work was paid. The pay already posted stays as it is; the
 // difference for the pieces already paid is posted on top (more pay as EARNING, less as
@@ -19,13 +27,56 @@ export interface RateDifference {
   newRate: string;
   /** Pieces already paid that the difference applies to. */
   pieces: number;
-  /** Who shares the difference, and how (the issue's or entry's own split). */
-  members: SplitMember[];
-  method: Exclude<SplitMethod, "AMOUNT">;
+  /** Packing: who shares the difference, and how (the entry's own split). */
+  members?: SplitMember[];
+  method?: Exclude<SplitMethod, "AMOUNT">;
+  /**
+   * Stitching: the receipts and rework resolutions the paid pieces came from, each with the people
+   * it paid and their proportions. Every one is adjusted on its own, and the link is recorded.
+   */
+  sources?: RateSource[];
   costKind: "STITCHING_LABOUR" | "PACKING_LABOUR";
   /** e.g. "SI-0012 · LOT-45"; the rates and pieces are added. */
   label: string;
   reason: string | null;
+}
+
+export interface RateSource {
+  type: "STITCHING" | "REWORK";
+  /** The receipt or the rework resolution. */
+  id: string;
+  pieces: number;
+  weights: Weighted[];
+}
+
+/** Each person's signed difference, and which source each part belongs to. */
+function differences(change: RateDifference, total: bigint) {
+  const shares = new Map<string, bigint>();
+  const links: { originType: string; originId: string; karigarId: string; amount: string }[] = [];
+
+  if (change.sources) {
+    for (const source of change.sources) {
+      // SAFETY: only called for a change between two rates (oldRate is not null).
+      for (const [karigarId, amount] of rateDelta(source.pieces, change.oldRate!, change.newRate, source.weights)) {
+        if (amount === 0n) continue;
+
+        shares.set(karigarId, (shares.get(karigarId) ?? 0n) + amount);
+        links.push({ originType: source.type, originId: source.id, karigarId, amount: paisaText(amount) });
+      }
+    }
+
+    return { shares, links };
+  }
+
+  // The split works on a positive amount; a cut in pay is the same split, negated.
+  const split = splitEarning(total < 0n ? -total : total, change.method ?? "EQUAL", change.members ?? []);
+
+  // SAFETY: the members and method are the ones the original pay was split with, which succeeded.
+  if (!split.ok) throw new Error(split.message);
+
+  for (const [karigarId, amount] of split.amounts) shares.set(karigarId, total < 0n ? -amount : amount);
+
+  return { shares, links };
 }
 
 /**
@@ -53,31 +104,24 @@ export async function postRateDifference(tx: Tx, actor: AuthContext, change: Rat
 
   if (total === 0n) return 0n;
 
-  // The split works on a positive amount; a cut in pay is the same split, negated.
-  const magnitude = total < 0n ? -total : total;
-  const split = splitEarning(magnitude, change.method, change.members);
-
-  // SAFETY: the members and method are the ones the original pay was split with, which succeeded.
-  if (!split.ok) throw new Error(split.message);
-
+  const { shares, links } = differences(change, total);
   const date = new Date(factoryToday());
-  const sign = total < 0n ? -1n : 1n;
   const rateText = paisaText(step);
   const description =
     `Rate change ${change.label} · Rs ${change.oldRate} → Rs ${change.newRate} · ${change.pieces} pcs` +
     (change.reason ? ` · ${change.reason}` : "");
 
   await tx.karigarLedgerEntry.createMany({
-    data: [...split.amounts]
-      .filter(([, amount]) => amount > 0n)
+    data: [...shares]
+      .filter(([, amount]) => amount !== 0n)
       .map(([karigarId, amount]) => ({
         karigarId,
         entryDate: date,
-        type: sign > 0n ? "EARNING" : "EARNING_REVERSAL",
+        type: amount > 0n ? "EARNING" : "EARNING_REVERSAL",
         payMode: "PER_PIECE",
         quantity: change.pieces,
         rate: rateText,
-        amount: paisaText(amount * sign),
+        amount: paisaText(amount),
         sourceType: "RATE_CHANGE",
         sourceId: row.id,
         description: description.slice(0, 500),
@@ -96,6 +140,10 @@ export async function postRateDifference(tx: Tx, actor: AuthContext, change: Rat
       createdById: actor.user.id,
     },
   });
+
+  if (links.length > 0) {
+    await tx.rateChangeAllocation.createMany({ data: links.map((link) => ({ rateChangeId: row.id, ...link })) });
+  }
 
   return total;
 }

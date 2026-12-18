@@ -140,7 +140,8 @@ describe("price & cost access", () => {
       expect(filled, `Fill the parameter of ${route} in the sweep, or list it in UNREACHED`).toBeDefined();
 
       const path = filled ? route.replace(/:[A-Za-z]+/, filled) : route;
-      const query = route === "/packing/last-rate" ? `?lotId=${lotId}` : "";
+      const query =
+        route === "/packing/last-rate" ? `?lotId=${lotId}` : route === "/karigars/duplicate-candidates" ? "?name=Ram" : "";
       const res = await admin.get(`/api/v1${path}${query}`);
 
       if (res.status === 403) continue;

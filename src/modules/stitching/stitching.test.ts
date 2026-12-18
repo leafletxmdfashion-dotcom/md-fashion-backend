@@ -1,3 +1,4 @@
+import { factoryToday } from "../../lib/business-date";
 import { beforeEach, describe, expect, it } from "vitest";
 
 import { createUser, loggedInClient, resetDatabase, sql, type TestClient } from "../../test/helpers";
@@ -5,7 +6,7 @@ import { splitEarning, toPaisa } from "./stitching.split";
 
 beforeEach(resetDatabase);
 
-const today = new Date().toISOString().slice(0, 10);
+const today = factoryToday();
 
 interface IssueLine {
   id: string;
@@ -178,6 +179,70 @@ describe("earning split", () => {
 });
 
 describe("teams", () => {
+  it("keeps inactive members off new work while preserving earlier work and allowing reactivation or removal", async () => {
+    const { owner, lotId, teamId, ram, sita } = await setup();
+    const personUrl = `/api/v1/karigars/${sita}`;
+    const teamUrl = `/api/v1/teams/${teamId}`;
+    const before = await issue(owner, lotId, teamId, [["Black", "S", 2]]);
+    const person = (await owner.get(personUrl)).body.data.karigar;
+
+    const off = await owner.send("patch", `${personUrl}/status`, { active: false });
+    expect(off.status).toBe(200);
+    expect(off.body.data.karigar).toMatchObject({ active: false, name: person.name, payMode: person.payMode });
+    expect((await owner.get(teamUrl)).body.data.team.members).toContainEqual(
+      expect.objectContaining({ karigarId: sita, active: false }),
+    );
+    const availableTeams = async () => {
+      const res = await owner.get("/api/v1/teams?active=true&kind=JOGADI");
+      expect(res.status).toBe(200);
+      return res.body.data.teams as { members: { name: string }[] }[];
+    };
+    expect((await availableTeams())[0]?.members.map((member) => member.name)).toEqual(["Ram"]);
+    expect((await issue(owner, lotId, teamId, [["Black", "S", 1]])).members.map((member) => member.name)).toEqual([
+      "Ram",
+    ]);
+
+    const receipt = (
+      await post(owner, `/api/v1/stitching/issues/${before.id}/receipts`, {
+        receiptDate: today,
+        lines: [{ issueLineId: before.lines[0]!.id, good: 2, rework: 0, reject: 0 }],
+      })
+    ).issue as Issue;
+    expect(receipt.receipts[0]!.allocations).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ karigarId: ram, amount: "12.50" }),
+        expect.objectContaining({ karigarId: sita, amount: "12.50" }),
+      ]),
+    );
+
+    expect((await owner.send("patch", `${personUrl}/status`, { active: true })).status).toBe(200);
+    expect((await issue(owner, lotId, teamId, [["Black", "S", 1]])).members.map((member) => member.name)).toEqual([
+      "Ram", "Sita",
+    ]);
+
+    const removed = await owner.send("put", teamUrl, { name: "Team Ram", members: [] });
+    expect(removed.status).toBe(200);
+    expect(removed.body.data.team.members).toEqual([]);
+    expect(await availableTeams()).toEqual([]);
+    const empty = await owner.send("post", "/api/v1/stitching/issues", {
+      lotId, operation: "Full stitching", rate: 12.5, issueDate: today,
+      teams: [{ teamId, lines: [{ colour: "Black", sizeLabel: "S", quantity: 1 }] }],
+    });
+    expect(empty.status).toBe(400);
+    expect((await owner.get(personUrl)).body.data.karigar.active).toBe(true);
+    expect((await owner.get(`/api/v1/stitching/issues/${before.id}`)).body.data.issue.members).toHaveLength(2);
+  });
+
+  it("limits staff status changes to people managers and validates the status", async () => {
+    const { owner, sita } = await setup();
+    const staff = await loggedInClient("staff@garment.test");
+    const url = `/api/v1/karigars/${sita}/status`;
+
+    expect((await staff.send("patch", url, { active: false })).status).toBe(403);
+    expect((await owner.send("patch", url, { active: "false" })).status).toBe(400);
+    expect((await owner.get(`/api/v1/karigars/${sita}`)).body.data.karigar.active).toBe(true);
+  });
+
   it("keeps membership history, refuses shares and counts the pieces a team holds", async () => {
     const { owner, lotId, teamId, ram, sita, hari } = await setup();
 
@@ -219,7 +284,9 @@ describe("teams", () => {
   });
 
   it("makes packing teams with their own code, keeps the type fixed, and keeps them out of stitching", async () => {
-    const { owner, lotId, ram, hari } = await setup();
+    const { owner, lotId, ram } = await setup();
+    // Packing teams take packing staff: a stitching karigar is refused.
+    const hari = await karigar(owner, "Puja", "PACKING_STAFF");
     const packing = (
       await post(owner, "/api/v1/teams", { kind: "PACKING", name: "Pack A", members: [{ karigarId: hari }] })
     ).team;
@@ -820,23 +887,10 @@ describe("one karigar and rate pending", () => {
       lines: [{ issueLineId: lineId, good, rework, reject: 0 }],
     });
 
-  it("issues to one karigar without a team, alongside a team, but never to a member of that team", async () => {
-    const { owner, lotId, teamId, ram, hari } = await setup();
+  // A team member may also take work on their own: see stitching-receipts.test.ts, "issue assignments".
+  it("issues to one karigar without a team, alongside a team", async () => {
+    const { owner, lotId, teamId, hari } = await setup();
     const lines = [{ colour: "Black", sizeLabel: "S", quantity: 2 }];
-
-    const clash = await owner.send("post", "/api/v1/stitching/issues", {
-      lotId,
-      operation: "Full stitching",
-      rate: 10,
-      issueDate: today,
-      teams: [
-        { teamId, lines },
-        { karigarId: ram, lines },
-      ],
-    });
-
-    expect(clash.status).toBe(400);
-    expect(clash.body.error.details["teams.1.teamId"][0]).toMatch(/Ram is already in Team Ram/);
 
     const both = await owner.send("post", "/api/v1/stitching/issues", {
       lotId,

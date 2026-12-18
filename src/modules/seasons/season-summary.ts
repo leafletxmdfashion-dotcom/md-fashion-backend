@@ -106,12 +106,12 @@ export async function seasonSections(seasonId: string, from: string, to: string,
       stitchingView
         ? prisma.$queryRaw<Row[]>`
             WITH issued AS (
-              SELECT COALESCE(i.team_id, i.karigar_id) AS id, max(i.team_name) AS holder, sum(il.quantity) AS issued
+              SELECT COALESCE(i.team_id, i.karigar_id, i.id) AS id, max(i.team_name) AS holder, sum(il.quantity) AS issued
               FROM stitching_issues i JOIN stitching_issue_lines il ON il.issue_id = i.id
               WHERE ${activeAtSeason("i.reversed_at", seasonId)} AND ${inSeason("i.issue_date")}
               GROUP BY 1
             ), back AS (
-              SELECT COALESCE(i.team_id, i.karigar_id) AS id, max(i.team_name) AS holder, sum(t.received) AS received,
+              SELECT COALESCE(i.team_id, i.karigar_id, i.id) AS id, max(i.team_name) AS holder, sum(t.received) AS received,
                      sum(t.good) AS good, sum(t.rework) AS rework, sum(t.reject) AS reject,
                      COALESCE(sum(r.good * (${rateAtSeason("i", "STITCHING_ISSUE", seasonId)})), 0) AS earned
               FROM stitching_receipts r JOIN stitching_issues i ON i.id = r.issue_id
@@ -160,10 +160,10 @@ export async function seasonSections(seasonId: string, from: string, to: string,
         : null,
       can("packing.view")
         ? prisma.$queryRaw<Row[]>`
-            SELECT max(COALESCE(e.team_name, e.packer_name)) AS team, count(*)::int AS entries,
+            SELECT max(COALESCE(e.team_name, e.packer_name, 'No packing pay')) AS team, count(*)::int AS entries,
                    count(DISTINCT e.lot_id)::int AS lots, sum(e.pieces)::int AS pieces,
                    COALESCE(sum(e.pieces * (${rateAtSeason("e", "PACKING_ENTRY", seasonId)})), 0)::float8 AS earned,
-                   (count(*) FILTER (WHERE (${rateAtSeason("e", "PACKING_ENTRY", seasonId)}) IS NULL))::int AS "ratePending"
+                   (count(*) FILTER (WHERE e.pay_mode = 'ASSIGNED' AND (${rateAtSeason("e", "PACKING_ENTRY", seasonId)}) IS NULL))::int AS "ratePending"
             FROM packing_entries e
             WHERE ${activeAtSeason("e.reversed_at", seasonId)} AND ${inSeason("e.pack_date")}
             GROUP BY COALESCE(e.team_id, e.packer_id) ORDER BY 4 DESC`

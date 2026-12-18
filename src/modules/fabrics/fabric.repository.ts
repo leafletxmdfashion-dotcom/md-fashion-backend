@@ -1,12 +1,14 @@
 import { prisma, Prisma, type Db } from "../../db/prisma";
+import { factoryToday } from "../../lib/business-date";
 import { columnFilters, contains, orderBy, page, where } from "../../lib/list-query";
 import { AVG_RATE, FABRIC_COLUMNS, INWARD_COLUMNS, MOVEMENT_COLUMNS, STOCK_VALUE } from "./fabric.columns";
-import { throughSeason } from "../../lib/season-query";
+import { activeAtSeason, throughSeason } from "../../lib/season-query";
 import type {
   AddBillInput,
   CreateInwardInput,
   EditInwardValues,
   FabricListQuery,
+  FabricOptionsQuery,
   InwardListQuery,
   MovementListQuery,
   MovementType,
@@ -128,11 +130,17 @@ const IN_USE = Prisma.sql`(s.balance <> 0 OR EXISTS (SELECT 1 FROM fabric_inward
 /**
  * A purchase movement whose purchase was deleted or replaced by an edit, or the entry that
  * cancelled it. Both always carry the purchase's full quantity, so the pair nets to zero.
+ * Only a cancel on the purchase's own day and season counts: there the pair is inside every period
+ * that shows either side. A correction posted later (a closed season's purchase, corrected in the
+ * current one) changes two periods, so both sides stay visible, each where it took effect.
  */
 const cancelledPurchase = (alias: string) => {
   const m = Prisma.raw(alias);
   return Prisma.sql`(${m}.type IN ('PURCHASE_IN', 'PURCHASE_REVERSAL') AND EXISTS (
-    SELECT 1 FROM fabric_inwards c WHERE c.id = ${m}.inward_id AND c.reversed_at IS NOT NULL))`;
+    SELECT 1 FROM fabric_inwards c WHERE c.id = ${m}.inward_id AND c.reversed_at IS NOT NULL
+      AND NOT EXISTS (SELECT 1 FROM fabric_movements x
+                      WHERE x.inward_id = c.id AND x.type = 'PURCHASE_REVERSAL'
+                        AND (x.movement_date <> c.inward_date OR x.season_id IS DISTINCT FROM c.season_id))))`;
 };
 
 const NEEDS_REORDER = Prisma.raw("(s.balance <= 0 OR s.balance <= f.low_stock_threshold)");
@@ -333,8 +341,8 @@ export const fabricRepository = {
   },
 
   /** Lightweight id/name list for pickers and the command palette. */
-  async options(): Promise<FabricOptionDto[]> {
-    const fabrics = await prisma.fabric.findMany({
+  async options(query: Partial<FabricOptionsQuery> & { id?: string } = {}, db: Db = prisma): Promise<FabricOptionDto[]> {
+    const fabrics = await db.fabric.findMany({
       select: {
         id: true,
         code: true,
@@ -345,9 +353,21 @@ export const fabricRepository = {
         stock: { select: { balance: true } },
       },
       where: {
-        OR: [{ stock: { balance: { not: 0 } } }, { inwards: { some: { reversedAt: null } } }, { lots: { some: {} } }],
+        ...(query.id ? { id: query.id } : {}),
+        ...(query.search ? { searchText: { contains: query.search.toLowerCase() } } : {}),
+        // Unless every fabric is asked for: only those in use (stock, a live purchase, or a lot).
+        ...(query.scope === "all" || query.id
+          ? {}
+          : {
+              OR: [
+                { stock: { balance: { not: 0 } } },
+                { inwards: { some: { reversedAt: null } } },
+                { lots: { some: {} } },
+              ],
+            }),
       },
       orderBy: [{ name: "asc" }, { code: "asc" }],
+      ...(query.page ? { skip: (query.page - 1) * (query.pageSize ?? 50), take: query.pageSize ?? 50 } : {}),
     });
     return fabrics.map(({ stock, unit, lowStockThreshold, ...fabric }) => ({
       ...fabric,
@@ -444,11 +464,11 @@ export const fabricRepository = {
     },
   ): Promise<void> {
     const isIn = movement.type === "PURCHASE_IN" || movement.type === "ADJUSTMENT_IN";
-    // Raw so an undated movement takes the database's current_date.
+    // An undated movement is dated today at the factory (the database clock is UTC: the wrong day before 05:45).
     await db.$executeRaw`
       INSERT INTO fabric_movements
         (fabric_id, movement_date, type, qty_in, qty_out, inward_id, reason, created_by)
-      VALUES (${movement.fabricId}::uuid, COALESCE(${movement.date ?? null}::date, current_date), ${movement.type},
+      VALUES (${movement.fabricId}::uuid, ${movement.date ?? factoryToday()}::date, ${movement.type},
               ${isIn ? movement.quantity : 0}, ${isIn ? 0 : movement.quantity},
               ${movement.inwardId ?? null}::uuid, ${movement.reason ?? null},
               ${movement.createdBy}::uuid)`;
@@ -590,11 +610,12 @@ export const inwardRepository = {
     // Waiting for a bill = posted (not reversed) and pending.
     if (query.billStatus === "PENDING") clauses.push(Prisma.sql`i.bill_status = 'PENDING' AND i.reversed_at IS NULL`);
     if (query.billStatus === "BILLED") clauses.push(Prisma.sql`i.bill_status = 'BILLED'`);
-    // An edit's old revision never lists; a deleted purchase only with "Show deleted".
+    // An edit's old revision never lists; a deleted purchase only with "Show deleted". A past
+    // season's list keeps a purchase that was only corrected after that season closed.
     clauses.push(
       query.deleted
         ? Prisma.sql`NOT EXISTS (SELECT 1 FROM fabric_inwards r WHERE r.replaces_id = i.id)`
-        : Prisma.sql`i.reversed_at IS NULL`,
+        : activeAtSeason("i.reversed_at", typeof query.seasonId === "string" ? query.seasonId : undefined),
     );
     return clauses;
   },

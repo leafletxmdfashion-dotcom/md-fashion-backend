@@ -1,4 +1,3 @@
-import type { Db } from "../../db/prisma";
 import type { CorrectionHandler } from "../corrections/registry";
 import { inwardRepository, type InwardDto } from "./fabric.repository";
 import { inwardNumber, removeInward } from "./fabric.service";
@@ -30,12 +29,9 @@ export const inwardCorrection: CorrectionHandler<InwardDto> = {
     ]);
     return blockers;
   },
-  async hardBlock(tx: Db, inward) {
-    const [row] = await tx.$queryRaw<{ closed: boolean }[]>`
-      SELECT s.status <> 'OPEN' AS closed FROM fabric_inwards i JOIN seasons s ON s.id = i.season_id
-      WHERE i.id = ${inward.id}::uuid`;
-    return row?.closed ? "It belongs to an ended season." : null;
-  },
+  // An ended season's purchase is corrected in the current season (the engine asks for that).
+  seasonTable: "fabric_inwards",
+  hardBlock: () => Promise.resolve(null),
   async effects(tx, inward, showMoney) {
     const [stock] = await tx.$queryRaw<{ balance: number }[]>`
       SELECT balance::float8 AS balance FROM fabric_stock WHERE fabric_id = ${inward.fabric.id}::uuid`;

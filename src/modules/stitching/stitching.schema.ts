@@ -117,6 +117,61 @@ const issueLines = z
   .min(1, "Enter how many pieces this team gets.")
   .max(300);
 
+const operation = z
+  .string()
+  .trim()
+  .min(1, "Enter the work, e.g. Full stitching.")
+  .max(60, "Keep it under 60 characters.");
+
+/**
+ * Correcting an issue: the work, the notes, and how many pieces each line holds (never fewer than
+ * have come back). Rate, date and who does the work are optional: left out, they stay as they are.
+ */
+export const issueEditSchema = z
+  .strictObject({
+    operation,
+    notes,
+    /** A new rate re-prices what was already paid (see setRate); it needs rates.manage and costing.view. */
+    rate: ratePerPiece.optional(),
+    /** Why the rate changed: needed once pay has been posted at the old one. */
+    rateReason: z
+      .string()
+      .trim()
+      .max(300, "Keep the reason under 300 characters.")
+      .nullish()
+      .transform((value) => value || null),
+    issueDate: businessDate.optional(),
+    /** A saved team, one karigar, or workers chosen for this work. Only while nothing has come back. */
+    assignee: z
+      .strictObject({
+        teamId: z.uuid().optional(),
+        karigarId: z.uuid().optional(),
+        karigarIds: z.array(z.uuid()).min(1, "Choose the workers.").max(30, "Choose at most 30 workers.").optional(),
+      })
+      .refine((value) => [value.teamId, value.karigarId, value.karigarIds].filter(Boolean).length === 1, {
+        message: "Choose a Jogadi team or a karigar.",
+      })
+      .refine((value) => new Set(value.karigarIds).size === (value.karigarIds?.length ?? 0), {
+        message: "Someone is chosen twice.",
+      })
+      .optional(),
+    lines: z
+      .array(z.strictObject({ id: z.uuid(), quantity: pieces("the pieces").min(1, "Keep at least 1 piece.") }))
+      .max(300)
+      .default([]),
+  })
+  .superRefine((issue, ctx) => {
+    const seen = new Set<string>();
+
+    issue.lines.forEach((line, index) => {
+      if (seen.has(line.id)) ctx.addIssue({ code: "custom", path: ["lines", index, "quantity"], message: "Listed twice." });
+
+      seen.add(line.id);
+    });
+  });
+
+export type IssueEditInput = z.infer<typeof issueEditSchema>;
+
 /**
  * Cut pieces of one lot, issued for one kind of work at one rate to one team, or
  * divided between several. Each team gets its own issue (SI-number); all are posted
@@ -125,17 +180,21 @@ const issueLines = z
 export const issueSchema = z
   .strictObject({
     lotId: z.uuid("Choose a lot."),
-    operation: z.string().trim().min(1, "Enter the work, e.g. Full stitching.").max(60, "Keep it under 60 characters."),
+    operation,
     /** Blank = rate pending: pieces move as usual, pay is posted when the rate is set. */
     rate: ratePerPiece.nullish().transform((value) => value ?? null),
     issueDate: businessDate,
     notes,
-    /** Each entry is a Jogadi team or one karigar on their own. */
+    /**
+     * Each entry is one assignment: a saved Jogadi team, one karigar on their own, or (karigarIds)
+     * workers chosen for this work only, who share it without a team being made.
+     */
     teams: z
       .array(
         z.strictObject({
           teamId: z.uuid("Choose a Jogadi team or a karigar.").optional(),
           karigarId: z.uuid("Choose a Jogadi team or a karigar.").optional(),
+          karigarIds: z.array(z.uuid()).min(1, "Choose the workers.").max(30, "Choose at most 30 workers.").optional(),
           lines: issueLines,
         }),
       )
@@ -146,9 +205,14 @@ export const issueSchema = z
     const chosen = new Set<string>();
 
     issue.teams.forEach((team, teamIndex) => {
-      const assignee = team.teamId ?? team.karigarId;
+      // A group is the same group whatever order its people were picked in.
+      const assignee = team.teamId ?? team.karigarId ?? (team.karigarIds ? [...team.karigarIds].sort().join(",") : undefined);
 
-      if (Boolean(team.teamId) === Boolean(team.karigarId)) {
+      if (new Set(team.karigarIds).size !== (team.karigarIds?.length ?? 0)) {
+        ctx.addIssue({ code: "custom", path: ["teams", teamIndex, "karigarIds"], message: "Someone is chosen twice." });
+      }
+
+      if ([team.teamId, team.karigarId, team.karigarIds].filter(Boolean).length !== 1) {
         ctx.addIssue({
           code: "custom",
           path: ["teams", teamIndex, "teamId"],
@@ -196,6 +260,22 @@ export const receiptSchema = z
       // Rows left at zero are not part of the receipt.
       .transform((lines) => lines.filter((line) => line.good + line.rework + line.reject > 0))
       .refine((lines) => lines.length > 0, "Enter the pieces received."),
+    /**
+     * Who is paid for this receipt: every member of the issue, switched on or off, plus anyone
+     * added for it. With `splitMethod`; replaces `split`, which older screens still send.
+     */
+    participants: z
+      .array(
+        z.strictObject({
+          karigarId: z.uuid(),
+          included: z.boolean(),
+          percent: z.number().min(0).max(100).multipleOf(0.01, "Use at most 2 decimals.").nullish(),
+          amount: z.number().min(0).max(99_999_999).multipleOf(0.01, "Use at most 2 decimals.").nullish(),
+        }),
+      )
+      .max(60)
+      .optional(),
+    splitMethod: z.enum(SPLIT_METHODS).optional(),
     /** Left out: the split the issue was given (equal, or the team's shares). */
     split: z
       .strictObject({
@@ -214,6 +294,23 @@ export const receiptSchema = z
   })
   .superRefine((receipt, ctx) => {
     const seen = new Set<string>();
+    const people = new Set<string>();
+
+    if (receipt.split && (receipt.participants || receipt.splitMethod)) {
+      ctx.addIssue({ code: "custom", path: ["split"], message: "Send the split one way: participants or split, not both." });
+    }
+
+    if (Boolean(receipt.participants) !== Boolean(receipt.splitMethod)) {
+      ctx.addIssue({ code: "custom", path: ["participants"], message: "Send who is paid together with how it is split." });
+    }
+
+    receipt.participants?.forEach((participant, index) => {
+      if (people.has(participant.karigarId)) {
+        ctx.addIssue({ code: "custom", path: ["participants", index, "karigarId"], message: "Listed twice." });
+      }
+
+      people.add(participant.karigarId);
+    });
 
     receipt.lines.forEach((line, index) => {
       if (seen.has(line.issueLineId))

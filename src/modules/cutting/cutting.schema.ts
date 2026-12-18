@@ -6,7 +6,7 @@ import { parseScaled } from "./cutting.calc";
 
 export const LOT_STATUSES = ["DRAFT", "ACTIVE", "COMPLETED", "CANCELLED"] as const;
 
-export const BATCH_STATUSES = ["DRAFT", "ISSUED", "FINALIZED", "REVERSED"] as const;
+export const BATCH_STATUSES = ["DRAFT", "ISSUED", "FINALIZED", "REVERSED", "DELETED"] as const;
 
 export const LOT_COLUMNS: ColumnSpecs = {
   lot: { type: "text", sql: "l.search_text", sortSql: "l.lot_key" },
@@ -275,6 +275,11 @@ export const lotListQuerySchema = z.object({ ...listPage, ...columnQueryFields(L
 export const batchListQuerySchema = z.object({
   ...listPage,
   lotId: z.uuid().optional(),
+  /** The Deleted view: cuttings deleted or reversed. The working list leaves them out. */
+  deleted: z
+    .enum(["true", "false"])
+    .optional()
+    .transform((value) => value === "true"),
   ...columnQueryFields(BATCH_COLUMNS),
 });
 

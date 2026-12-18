@@ -371,6 +371,68 @@ model Karigar {
   @@map("karigars")
 }
 
+/// Who is paid for one receipt and in what proportion (see stitching/receipt-allocation.ts).
+model StitchingReceiptParticipant {
+  receiptId   String   @map("receipt_id") @db.Uuid
+  karigarId   String   @map("karigar_id") @db.Uuid
+  karigarName String   @map("karigar_name")
+  position    Int
+  /// ISSUE | ADDED (CHECK constraint)
+  source      String
+  included    Boolean
+  percent     Decimal? @db.Decimal(5, 2)
+  amount      Decimal? @db.Decimal(14, 2)
+  /// Relative share of the receipt's pay; 0 when left out.
+  weight      BigInt
+
+  @@id([receiptId, karigarId])
+  @@map("stitching_receipt_participants")
+}
+
+/// Which receipt or rework resolution each person's part of a rate change belongs to.
+model RateChangeAllocation {
+  rateChangeId String  @map("rate_change_id") @db.Uuid
+  /// STITCHING | REWORK (CHECK constraint)
+  originType   String  @map("origin_type")
+  originId     String  @map("origin_id") @db.Uuid
+  karigarId    String  @map("karigar_id") @db.Uuid
+  amount       Decimal @db.Decimal(14, 2)
+
+  @@id([rateChangeId, originId, karigarId])
+  @@index([originId], map: "rate_change_allocations_origin")
+  @@map("rate_change_allocations")
+}
+
+/// A posting sent twice is made once (raw SQL in lib/idempotency.ts).
+model IdempotencyKey {
+  actorId     String   @map("actor_id") @db.Uuid
+  scope       String
+  key         String
+  requestHash String   @map("request_hash")
+  result      Json?
+  createdAt   DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  @@id([actorId, scope, key])
+  @@map("idempotency_keys")
+}
+
+/// Who is on which season's roster (raw SQL in karigars/season-roster.ts). No row = not enrolled.
+model KarigarSeasonMembership {
+  seasonId  String   @map("season_id") @db.Uuid
+  karigarId String   @map("karigar_id") @db.Uuid
+  /// ACTIVE | ARCHIVED (CHECK constraint)
+  status    String
+  /// EXPLICIT | INFERRED (CHECK constraint)
+  origin    String   @default("EXPLICIT")
+  reason    String?
+  changedBy String?  @map("changed_by") @db.Uuid
+  changedAt DateTime @default(now()) @map("changed_at") @db.Timestamptz(6)
+
+  @@id([seasonId, karigarId])
+  @@index([karigarId], map: "karigar_season_memberships_karigar")
+  @@map("karigar_season_memberships")
+}
+
 /// Person ledger. Append-only (trigger); one earning per source document, reversed by a negative row.
 model KarigarLedgerEntry {
   id          String          @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
@@ -507,11 +569,20 @@ model ProductionLot {
 /// One cutting job of a lot under one marker. Posting totals are written once, on finalize.
 model CuttingBatch {
   id                  String            @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
-  number              Int               @unique @default(autoincrement())
+  number              Int               @default(autoincrement())
+  /// Edited by replacement: same number, next revision; replaces_id is the row it corrected.
+  /// STOCK: cut from store fabric. WASTAGE: cut from an offcut (wastage_movement_id) or scrap of a fabric (wastage_fabric_id).
+  origin            String   @default("STOCK")
+  wastageMovementId String?  @map("wastage_movement_id") @db.Uuid
+  wastageFabricId   String?  @map("wastage_fabric_id") @db.Uuid
+  revision            Int               @default(0)
+  replacesId          String?           @unique @map("replaces_id") @db.Uuid
+  replaces            CuttingBatch?     @relation("CuttingRevisions", fields: [replacesId], references: [id], onDelete: NoAction, onUpdate: NoAction)
+  replacedBy          CuttingBatch?     @relation("CuttingRevisions")
   lotId               String            @map("lot_id") @db.Uuid
   cuttingMasterId     String?           @map("cutting_master_id") @db.Uuid
   cuttingDate         DateTime          @map("cutting_date") @db.Date
-  /// DRAFT | ISSUED | FINALIZED | REVERSED (CHECK constraint)
+  /// DRAFT | ISSUED | FINALIZED | REVERSED | DELETED (CHECK constraint)
   status              String            @default("DRAFT")
   /// Fabric cost posted at a provisional rate (a bill was pending); re-costed when the bill is added.
   /// Finalized by a season-paid cutting master: paid through the season statement.
@@ -564,6 +635,7 @@ model CuttingBatch {
   costs               LotCost[]
   fabricMovements     FabricMovement[]
 
+  @@unique([number, revision], map: "cutting_batches_number_revision_key")
   @@index([cuttingDate(sort: Desc), number(sort: Desc)], map: "cutting_batches_date_idx")
   @@index([lotId, number], map: "cutting_batches_lot_idx")
   seasonId String? @map("season_id") @db.Uuid
@@ -783,6 +855,8 @@ model StitchingIssue {
   rate           Decimal?               @db.Decimal(12, 2)
   /// EQUAL | PERCENT (CHECK constraint)
   splitMethod    String                 @map("split_method")
+  /// Generated: TEAM | SOLO | AD_HOC (a one-off group: neither a team nor one karigar). Never written.
+  assigneeKind   String?                @default(dbgenerated("CASE WHEN (team_id IS NOT NULL) THEN 'TEAM'::text WHEN (karigar_id IS NOT NULL) THEN 'SOLO'::text ELSE 'AD_HOC'::text END")) @map("assignee_kind")
   issueDate      DateTime               @map("issue_date") @db.Date
   notes          String?
   status         String                 @default("POSTED")
@@ -844,7 +918,12 @@ model StitchingIssueMember {
 /// Stitched pieces received back: Good, Rework and Reject. POSTED | REVERSED (CHECK constraint).
 model StitchingReceipt {
   id             String                 @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
-  number         Int                    @unique @default(autoincrement())
+  number         Int                    @default(autoincrement())
+  /// Edited by replacement: same number, next revision; replaces_id is the row it corrected.
+  revision       Int                    @default(0)
+  replacesId     String?                @unique @map("replaces_id") @db.Uuid
+  replaces       StitchingReceipt?      @relation("ReceiptRevisions", fields: [replacesId], references: [id], onDelete: NoAction, onUpdate: NoAction)
+  replacedBy     StitchingReceipt?      @relation("ReceiptRevisions")
   issueId        String                 @map("issue_id") @db.Uuid
   lotId          String                 @map("lot_id") @db.Uuid
   receiptDate    DateTime               @map("receipt_date") @db.Date
@@ -866,6 +945,7 @@ model StitchingReceipt {
   lines          StitchingReceiptLine[]
   reworkItems    ReworkItem[]
 
+  @@unique([number, revision], map: "stitching_receipts_number_revision_key")
   @@index([issueId], map: "stitching_receipts_issue_idx")
   @@index([lotId], map: "stitching_receipts_lot_idx")
   seasonId String? @map("season_id") @db.Uuid
@@ -933,6 +1013,8 @@ model ReworkResolution {
   failed       Int
   failedReason String?    @map("failed_reason")
   earning      Decimal    @default(0) @db.Decimal(14, 2)
+  /// RECEIPT: paid like its receipt (who was on it, in what proportion). ISSUE: the older rule, the issue's roster.
+  payBasis     String     @default("RECEIPT") @map("pay_basis")
   createdById  String     @map("created_by") @db.Uuid
   createdAt    DateTime   @default(now()) @map("created_at") @db.Timestamptz(6)
   rework       ReworkItem @relation(fields: [reworkId], references: [id], onDelete: NoAction, onUpdate: NoAction)
@@ -958,6 +1040,8 @@ model PackingEntry {
   teamName       String?              @map("team_name")
   packDate       DateTime             @map("pack_date") @db.Date
   pieces         Int
+  /// ASSIGNED: one packing team or person is paid (rate may be pending). UNASSIGNED: nobody is paid.
+  payMode        String               @default("ASSIGNED") @map("pay_mode")
   /// Null = rate pending: earning stays 0 and nothing is paid until it is set (see rate_changes).
   rate           Decimal?             @db.Decimal(12, 2)
   earning        Decimal              @db.Decimal(14, 2)
@@ -1148,6 +1232,9 @@ model WastageEntry {
   reversedAt     DateTime?          @map("reversed_at") @db.Timestamptz(6)
   reversedById   String?            @map("reversed_by") @db.Uuid
   reversalReason String?            @map("reversal_reason")
+  /// What the items were made from: a listed offcut, or scrap of a fabric. Null on older entries.
+  sourceMovementId String? @map("source_movement_id") @db.Uuid
+  sourceFabricId   String? @map("source_fabric_id") @db.Uuid
   createdById    String             @map("created_by") @db.Uuid
   createdAt      DateTime           @default(now()) @map("created_at") @db.Timestamptz(6)
   lot            ProductionLot      @relation(fields: [lotId], references: [id], onDelete: NoAction, onUpdate: NoAction)
